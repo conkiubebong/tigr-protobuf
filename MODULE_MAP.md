@@ -1,5 +1,19 @@
 # Module map
 
+## Capabilities
+
+Install `tigr-protobuf` with `daomai install tigr-protobuf` and import `tigr_protobuf`. There are no external module dependencies. Release verification covers Windows x64 and Linux x64.
+
+| Task | Public API | Source |
+| --- | --- | --- |
+| Encode and decode bounded base-128 unsigned varints | `encode_varint`, `decode_varint` | `tigr_protobuf.tg` |
+| Build wire-type 0 integer fields and wire-type 2 length-delimited fields | `field_varint`, `field_text` | `tigr_protobuf.tg` |
+| Find the first matching field in provided wire data | `first_varint`, `first_text` | `tigr_protobuf.tg` |
+
+A wire string stores one character per byte. Callers supply field numbers and convert external binary or UTF-8 buffers explicitly. Field scans stop at the first match, so validate the full message separately when needed.
+
+See the [consumer example](README.md#install-and-example).
+
 Generated from the current .tg source tree for **tigr-protobuf**.
 
 - Distribution/import identifiers: `tigr_protobuf`
