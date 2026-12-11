@@ -1,0 +1,29 @@
+import sys
+from tigr_protobuf import decode_varint, encode_varint, field_text, field_varint, first_text, first_varint
+
+
+def main() -> int:
+    if encode_varint(300) != chr(172) + chr(2):
+        return 1
+    decoded: list[int] = decode_varint(chr(172) + chr(2))
+    if decoded[0] != 300 or decoded[1] != 2:
+        return 2
+    message: str = field_varint(1, 150) + field_text(2, "tigr")
+    if first_varint(message, 1) != 150 or first_text(message, 2) != "tigr":
+        return 3
+    if message != chr(8) + chr(150) + chr(1) + chr(18) + chr(4) + "tigr":
+        return 4
+    unknown: str = chr(40) + chr(7) + chr(49) + "12345678" + message
+    if first_varint(unknown, 1) != 150 or first_text(unknown, 2) != "tigr":
+        return 5
+    overflow: list[int] = decode_varint(chr(128) * 10)
+    trailing: list[int] = decode_varint(chr(2) + chr(128))
+    if overflow[0] != -1 or trailing[0] != 2:
+        return 6
+    if first_varint(message, 9) != -1 or field_text(1, "x" * 20, 4) != "":
+        return 7
+    print("Protocol Buffers wire checks passed")
+    return 0
+
+
+sys.exit(main())

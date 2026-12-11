@@ -1,0 +1,145 @@
+"""Small bounded Protocol Buffers wire codec implemented in pure Tigr.
+
+The API follows the wire-level behavior used by Rust prost and Go protobuf:
+field numbers are positive, varints are little-endian base-128, and strings
+use length-delimited fields. Schema generation and reflection are separate
+layers; callers provide the schema they expect.
+"""
+
+
+def _byte(value: int) -> str:
+    return chr(value & 255)
+
+
+def encode_varint(value: int) -> str:
+    """Encode a non-negative integer as a protobuf varint."""
+    if value < 0:
+        return ""
+    out: str = ""
+    n: int = value
+    while n >= 128:
+        out = out + _byte((n & 127) | 128)
+        n = n >> 7
+    return out + _byte(n)
+
+
+def decode_varint(raw: str, offset: int = 0, limit: int = 10) -> list[int]:
+    """Return ``[value, next_offset]`` or ``[-1, offset]`` when invalid."""
+    if offset < 0 or offset >= len(raw) or limit < 1:
+        return [-1, offset]
+    value: int = 0
+    shift: int = 0
+    at: int = offset
+    while at < len(raw) and at - offset < limit:
+        part: int = ord(raw[at])
+        if at - offset == 9 and part > 1:
+            return [-1, offset]
+        value = value | ((part & 127) << shift)
+        at += 1
+        if (part & 128) == 0:
+            return [value, at]
+        shift += 7
+    return [-1, offset]
+
+
+def _key(field: int, wire: int) -> str:
+    if field < 1 or field > 536870911 or wire < 0 or wire > 5:
+        return ""
+    return encode_varint((field << 3) | wire)
+
+
+def field_varint(field: int, value: int) -> str:
+    """Encode a wire-type-0 integer field."""
+    key: str = _key(field, 0)
+    encoded: str = encode_varint(value)
+    if key == "" or encoded == "":
+        return ""
+    return key + encoded
+
+
+def field_text(field: int, value: str, max_bytes: int = 1048576) -> str:
+    """Encode a UTF-8-independent byte-preserving length-delimited field."""
+    key: str = _key(field, 2)
+    size: str = encode_varint(len(value))
+    if key == "" or size == "" or len(value) > max_bytes:
+        return ""
+    return key + size + value
+
+
+def first_varint(raw: str, wanted_field: int, max_bytes: int = 1048576) -> int:
+    """Find the first wire-type-0 field, returning -1 when absent or invalid."""
+    if wanted_field < 1 or len(raw) > max_bytes:
+        return -1
+    at: int = 0
+    while at < len(raw):
+        key: list[int] = decode_varint(raw, at)
+        if key[0] < 8 or key[1] <= at:
+            return -1
+        at = key[1]
+        field: int = key[0] >> 3
+        wire: int = key[0] & 7
+        if wire == 0:
+            value: list[int] = decode_varint(raw, at)
+            if value[0] < 0:
+                return -1
+            at = value[1]
+            if field == wanted_field:
+                return value[0]
+        elif wire == 2:
+            size: list[int] = decode_varint(raw, at)
+            if size[0] < 0 or size[0] > max_bytes:
+                return -1
+            at = size[1] + size[0]
+            if at > len(raw):
+                return -1
+        elif wire == 1:
+            at += 8
+            if at > len(raw):
+                return -1
+        elif wire == 5:
+            at += 4
+            if at > len(raw):
+                return -1
+        else:
+            return -1
+    return -1
+
+
+def first_text(raw: str, wanted_field: int, max_bytes: int = 1048576) -> str:
+    """Find the first wire-type-2 field, returning an empty string when absent."""
+    if wanted_field < 1 or len(raw) > max_bytes:
+        return ""
+    at: int = 0
+    while at < len(raw):
+        key: list[int] = decode_varint(raw, at)
+        if key[0] < 8 or key[1] <= at:
+            return ""
+        at = key[1]
+        field: int = key[0] >> 3
+        wire: int = key[0] & 7
+        if wire == 0:
+            value: list[int] = decode_varint(raw, at)
+            if value[0] < 0:
+                return ""
+            at = value[1]
+        elif wire == 2:
+            size: list[int] = decode_varint(raw, at)
+            if size[0] < 0 or size[0] > max_bytes:
+                return ""
+            start: int = size[1]
+            at = start + size[0]
+            if at > len(raw):
+                return ""
+            if field == wanted_field:
+                return raw[start:at]
+        elif wire == 1:
+            at += 8
+            if at > len(raw):
+                return ""
+        elif wire == 5:
+            at += 4
+            if at > len(raw):
+                return ""
+        else:
+            return ""
+    return ""
