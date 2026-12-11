@@ -1,22 +1,28 @@
 {
-    "name":  "tigr-protobuf",
-    "description":  "Protocol Buffers wire format over byte lists: varints, groups, packed fields, unknown-field preservation, schema-light messages and strict limits.",
-    "imports":  [
-                    "tigr_protobuf"
-                ],
-    "verified_targets":  [
-                             "windows-x64",
-                             "linux-x64"
-                         ],
-    "latest":  "v0.1.2",
-    "versions":  {
-                     "v0.1.2":  {
-                                    "url":  "https://github.com/conkiubebong/tigr-protobuf/releases/download/v0.1.2/tigr-protobuf-v0.1.2.zip",
-                                    "sha256":  "a672c1450f5cd6d534f341d245ab224e91f074d618cbdce48ecc4d17b58fcfe4",
-                                    "date":  "2026-12-11",
-                                    "dependencies":  {
-
-                                                     }
-                                }
-                 }
+  "name": "tigr-protobuf",
+  "description": "Protocol Buffers wire format over byte lists: varints, groups, packed fields, unknown-field preservation, schema-light messages and strict limits.",
+  "latest": "v0.2.0",
+  "versions": {
+    "v0.1.2": {
+      "url": "https://github.com/conkiubebong/tigr-protobuf/releases/download/v0.1.2/tigr-protobuf-v0.1.2.zip",
+      "sha256": "a672c1450f5cd6d534f341d245ab224e91f074d618cbdce48ecc4d17b58fcfe4",
+      "date": "2026-12-11",
+      "dependencies": {}
+    },
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr-protobuf/releases/download/v0.2.0/tigr-protobuf-v0.2.0.zip",
+      "sha256": "edf916999a1ef4d6f832acbc2947d1a538363294714934fa39aca6cb669cce12",
+      "date": "2026-12-12",
+      "dependencies": {
+        "tigr-binformat": "v0.2.0"
+      }
+    }
+  },
+  "imports": [
+    "tigr_protobuf"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
