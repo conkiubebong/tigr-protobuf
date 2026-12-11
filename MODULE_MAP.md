@@ -1,8 +1,8 @@
-﻿# Module map
+# Module map
 
 ## Capabilities
 
-Install `tigr-protobuf` with `daomai install tigr-protobuf` and import `tigr_protobuf`. Depends on `tigr-binformat` v0.2.0. Verified on Windows x64 and Linux x64. See the [README example](README.md#example).
+Install `tigr-binformat-0.2.0` first, then `tigr-protobuf` with `daomai install tigr-protobuf`, and import `tigr_protobuf`. Depends on `tigr-binformat` v0.2.0. Verified on Windows x64 and Linux x64. See the [README example](README.md#example).
 
 | Task | Public API | Source |
 | --- | --- | --- |

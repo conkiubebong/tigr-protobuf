@@ -9,7 +9,7 @@ Version 0.2.0 replaces the 0.1 string helpers as the main API. They still work (
 
 ## Capabilities
 
-Install with `daomai install tigr-protobuf` (it installs `tigr-binformat` as well) and import
+Install with `daomai install tigr-binformat-0.2.0` and then `daomai install tigr-protobuf` (installs do not pull dependencies) and import
 `tigr_protobuf`. Verified on Windows x64 and Linux x64.
 
 | Task | Public API |
