@@ -1,0 +1,694 @@
+﻿"""A schema-light protobuf message: the ordered list of wire fields, typed accessors by field number.
+
+`pb_decode` splits a message into fields without interpreting them, so every field,
+known or not, survives `pb_encode` (unknown-field preservation). The caller states the
+type when reading (`pb_get_sint64(msg, 5)`), the way generated code would. Proto3 rules:
+the last occurrence of a scalar wins, repeated numeric fields accept packed and
+unpacked forms mixed, an embedded message that appears twice is merged, and a field
+whose wire type does not fit the requested type is ignored (kept as unknown).
+"""
+
+from tigr_binformat import bytes_to_hex, u64_to_text, utf8_valid, utf8_decode, utf8_encode, put_u32_le, put_u64_le, get_u32_le, get_u64_le
+from ._wire import PbReader, put_varint, put_tag, put_len_bytes, zigzag64, unzigzag64, unzigzag32
+from ._wire import WIRE_VARINT, WIRE_I64, WIRE_LEN, WIRE_SGROUP, WIRE_EGROUP, WIRE_I32
+from ._wire import ERR_OK, ERR_LIMIT, ERR_UTF8, ERR_TRUNCATED, ERR_VARINT, ERR_GROUP, DEFAULT_MAX_DEPTH
+
+DEFAULT_MAX_BYTES: int = 268435456
+DEFAULT_MAX_FIELDS: int = 4194304
+
+
+class PbField:
+    """One wire field. `v` holds a varint value or fixed32/fixed64 bits; for length-delimited
+    fields and groups the payload (group: body without end key) is `msg.buf[start:end]`."""
+
+    number: int
+    wire: int
+    v: int
+    start: int
+    end: int
+
+    def __init__(self, number: int, wire: int) -> None:
+        self.number = number
+        self.wire = wire
+        self.v = 0
+        self.start = 0
+        self.end = 0
+
+
+class PbMessage:
+    """Fields in wire order plus the buffer their payloads point into.
+
+    `err` is 0 after a clean decode; otherwise the first `ERR_*` code (the fields read before
+    the error are still present). A decoded message shares the caller's input list until the
+    first modification, which copies it first."""
+
+    buf: list[int]
+    fields: list[PbField]
+    err: int
+    shared: bool
+
+    def __init__(self) -> None:
+        self.buf = []
+        self.fields = []
+        self.err = ERR_OK
+        self.shared = False
+
+
+def pb_new() -> PbMessage:
+    """An empty message to fill with the `pb_add_*` functions."""
+    return PbMessage()
+
+
+def _decode_range(data: list[int], start: int, end: int, max_depth: int, max_fields: int) -> PbMessage:
+    msg: PbMessage = PbMessage()
+    msg.buf = data
+    msg.shared = True
+    r: PbReader = PbReader(data, start, end)
+    r.max_depth = max_depth
+    while r.next():
+        if len(msg.fields) >= max_fields:
+            r.fail(ERR_LIMIT)
+            break
+        f: PbField = PbField(r.field, r.wire)
+        w: int = r.wire
+        if w == WIRE_VARINT:
+            f.v = r.varint()
+        elif w == WIRE_I32:
+            f.v = r.read_fixed32()
+        elif w == WIRE_I64:
+            f.v = r.read_fixed64()
+        elif w == WIRE_LEN:
+            r.read_len()
+            f.start = r.span_start
+            f.end = r.span_end
+        elif w == WIRE_SGROUP:
+            r.skip()
+            f.start = r.span_start
+            f.end = r.span_end
+        else:
+            r.fail(ERR_GROUP)
+        if r.err != ERR_OK:
+            break
+        msg.fields.append(f)
+    msg.err = r.err
+    return msg
+
+
+def pb_decode(data: list[int], max_depth: int = 100, max_bytes: int = 268435456, max_fields: int = 4194304) -> PbMessage:
+    """Split `data` into wire fields. Check `msg.err`; on error `msg.fields` holds what was read.
+
+    `max_depth` bounds start-group nesting, `max_bytes` the input size, `max_fields` the field count."""
+    if len(data) > max_bytes:
+        m: PbMessage = PbMessage()
+        m.err = ERR_LIMIT
+        return m
+    return _decode_range(data, 0, len(data), max_depth, max_fields)
+
+
+def pb_encode(msg: PbMessage) -> list[int]:
+    """Serialise the fields in their current order. Varints are written minimally."""
+    out: list[int] = []
+    i: int = 0
+    n: int = len(msg.fields)
+    while i < n:
+        f: PbField = msg.fields[i]
+        w: int = f.wire
+        put_tag(out, f.number, w)
+        if w == WIRE_VARINT:
+            put_varint(out, f.v)
+        elif w == WIRE_I32:
+            put_u32_le(out, f.v)
+        elif w == WIRE_I64:
+            put_u64_le(out, f.v)
+        elif w == WIRE_LEN:
+            put_varint(out, f.end - f.start)
+            j: int = f.start
+            while j < f.end:
+                out.append(msg.buf[j])
+                j += 1
+        else:
+            j2: int = f.start
+            while j2 < f.end:
+                out.append(msg.buf[j2])
+                j2 += 1
+            put_tag(out, f.number, WIRE_EGROUP)
+        i += 1
+    return out
+
+
+def pb_field_count(msg: PbMessage) -> int:
+    """Number of wire fields (a packed field counts once)."""
+    return len(msg.fields)
+
+
+def _find_last(msg: PbMessage, number: int, wire: int) -> int:
+    i: int = len(msg.fields) - 1
+    while i >= 0:
+        f: PbField = msg.fields[i]
+        if f.number == number and f.wire == wire:
+            return i
+        i -= 1
+    return -1
+
+
+def pb_has(msg: PbMessage, number: int) -> bool:
+    """True when any field with this number is present."""
+    i: int = 0
+    while i < len(msg.fields):
+        if msg.fields[i].number == number:
+            return True
+        i += 1
+    return False
+
+
+def pb_unknown_numbers(msg: PbMessage, known: list[int]) -> list[int]:
+    """Field numbers present in `msg` that are not in `known`, in wire order, without repeats."""
+    out: list[int] = []
+    i: int = 0
+    while i < len(msg.fields):
+        num: int = msg.fields[i].number
+        seen: bool = False
+        j: int = 0
+        while j < len(known):
+            if known[j] == num:
+                seen = True
+            j += 1
+        j = 0
+        while j < len(out):
+            if out[j] == num:
+                seen = True
+            j += 1
+        if not seen:
+            out.append(num)
+        i += 1
+    return out
+
+
+def pb_clear(msg: PbMessage, number: int) -> None:
+    """Remove every field with this number."""
+    kept: list[PbField] = []
+    i: int = 0
+    while i < len(msg.fields):
+        if msg.fields[i].number != number:
+            kept.append(msg.fields[i])
+        i += 1
+    msg.fields = kept
+
+
+# ------------------------------------------------------------ scalar reads --
+
+
+def pb_get_varint(msg: PbMessage, number: int, default: int = 0) -> int:
+    """`uint64`/`int64` value of the last varint field `number`, as a 64-bit pattern."""
+    i: int = _find_last(msg, number, WIRE_VARINT)
+    if i < 0:
+        return default
+    return msg.fields[i].v
+
+
+def pb_get_int32(msg: PbMessage, number: int, default: int = 0) -> int:
+    """`int32`: the low 32 bits of the varint, sign-extended (so a 10-byte negative decodes)."""
+    i: int = _find_last(msg, number, WIRE_VARINT)
+    if i < 0:
+        return default
+    v: int = msg.fields[i].v & 4294967295
+    if v >= 2147483648:
+        return v - 4294967296
+    return v
+
+
+def pb_get_uint32(msg: PbMessage, number: int, default: int = 0) -> int:
+    """`uint32`: the low 32 bits of the varint."""
+    i: int = _find_last(msg, number, WIRE_VARINT)
+    if i < 0:
+        return default
+    return msg.fields[i].v & 4294967295
+
+
+def pb_get_sint32(msg: PbMessage, number: int, default: int = 0) -> int:
+    """`sint32` (ZigZag)."""
+    i: int = _find_last(msg, number, WIRE_VARINT)
+    if i < 0:
+        return default
+    return unzigzag32(msg.fields[i].v & 4294967295)
+
+
+def pb_get_sint64(msg: PbMessage, number: int, default: int = 0) -> int:
+    """`sint64` (ZigZag)."""
+    i: int = _find_last(msg, number, WIRE_VARINT)
+    if i < 0:
+        return default
+    return unzigzag64(msg.fields[i].v)
+
+
+def pb_get_bool(msg: PbMessage, number: int, default: bool = False) -> bool:
+    """`bool`: any nonzero varint is true."""
+    i: int = _find_last(msg, number, WIRE_VARINT)
+    if i < 0:
+        return default
+    return msg.fields[i].v != 0
+
+
+def pb_get_fixed32(msg: PbMessage, number: int, default: int = 0) -> int:
+    """`fixed32` (0..2**32-1)."""
+    i: int = _find_last(msg, number, WIRE_I32)
+    if i < 0:
+        return default
+    return msg.fields[i].v
+
+
+def pb_get_sfixed32(msg: PbMessage, number: int, default: int = 0) -> int:
+    """`sfixed32`."""
+    i: int = _find_last(msg, number, WIRE_I32)
+    if i < 0:
+        return default
+    v: int = msg.fields[i].v
+    if v >= 2147483648:
+        return v - 4294967296
+    return v
+
+
+def pb_get_fixed64(msg: PbMessage, number: int, default: int = 0) -> int:
+    """`fixed64`/`sfixed64` as a 64-bit pattern."""
+    i: int = _find_last(msg, number, WIRE_I64)
+    if i < 0:
+        return default
+    return msg.fields[i].v
+
+
+def pb_get_double(msg: PbMessage, number: int) -> float:
+    """`double`; 0.0 when absent (see `pb_has`)."""
+    i: int = _find_last(msg, number, WIRE_I64)
+    if i < 0:
+        return __float_from_bits(0)
+    return __float_from_bits(msg.fields[i].v)
+
+
+def pb_get_float(msg: PbMessage, number: int) -> float:
+    """`float`, widened to binary64; 0.0 when absent (see `pb_has`)."""
+    i: int = _find_last(msg, number, WIRE_I32)
+    if i < 0:
+        return __float_from_bits(0)
+    return f32_from_bits(msg.fields[i].v)
+
+
+def _copy_range(buf: list[int], start: int, end: int) -> list[int]:
+    out: list[int] = []
+    j: int = start
+    while j < end:
+        out.append(buf[j])
+        j += 1
+    return out
+
+
+def pb_get_bytes(msg: PbMessage, number: int) -> list[int]:
+    """Payload of the last length-delimited field `number` (a copy); empty when absent."""
+    i: int = _find_last(msg, number, WIRE_LEN)
+    if i < 0:
+        return []
+    f: PbField = msg.fields[i]
+    return _copy_range(msg.buf, f.start, f.end)
+
+
+def pb_get_string(msg: PbMessage, number: int) -> str:
+    """The `string` field `number`. Ill-formed UTF-8 decodes with U+FFFD; use `pb_string_ok` to detect it."""
+    return utf8_decode(pb_get_bytes(msg, number))
+
+
+def pb_string_ok(msg: PbMessage, number: int) -> bool:
+    """True when the last `string` field `number` is absent or well-formed UTF-8 (the proto3 requirement)."""
+    return utf8_valid(pb_get_bytes(msg, number))
+
+
+def pb_get_message(msg: PbMessage, number: int, max_depth: int = 100) -> PbMessage:
+    """Decode the embedded message `number`. Several occurrences are merged (their payloads are
+    concatenated, as the protobuf specification defines). Absent gives an empty message."""
+    count: int = 0
+    first: int = -1
+    i: int = 0
+    while i < len(msg.fields):
+        f: PbField = msg.fields[i]
+        if f.number == number and f.wire == WIRE_LEN:
+            if count == 0:
+                first = i
+            count += 1
+        i += 1
+    if count == 0:
+        return PbMessage()
+    if count == 1:
+        g: PbField = msg.fields[first]
+        return _decode_range(msg.buf, g.start, g.end, max_depth, DEFAULT_MAX_FIELDS)
+    joined: list[int] = []
+    k: int = 0
+    while k < len(msg.fields):
+        h: PbField = msg.fields[k]
+        if h.number == number and h.wire == WIRE_LEN:
+            j: int = h.start
+            while j < h.end:
+                joined.append(msg.buf[j])
+                j += 1
+        k += 1
+    return _decode_range(joined, 0, len(joined), max_depth, DEFAULT_MAX_FIELDS)
+
+
+def pb_get_repeated_messages(msg: PbMessage, number: int, max_depth: int = 100) -> list[PbMessage]:
+    """Every occurrence of the repeated embedded-message field `number`, each decoded on its own
+    (zero-copy, in wire order). Unlike `pb_get_message` nothing is merged."""
+    out: list[PbMessage] = []
+    i: int = 0
+    while i < len(msg.fields):
+        f: PbField = msg.fields[i]
+        if f.number == number and f.wire == WIRE_LEN:
+            out.append(_decode_range(msg.buf, f.start, f.end, max_depth, DEFAULT_MAX_FIELDS))
+        i += 1
+    return out
+
+# ---------------------------------------------------------- repeated reads --
+
+
+def pb_get_repeated_varints(msg: PbMessage, number: int) -> list[int]:
+    """All values of repeated varint field `number`, packed or not, as 64-bit patterns.
+    A malformed packed run sets `msg.err`."""
+    out: list[int] = []
+    i: int = 0
+    while i < len(msg.fields):
+        f: PbField = msg.fields[i]
+        if f.number == number:
+            if f.wire == WIRE_VARINT:
+                out.append(f.v)
+            elif f.wire == WIRE_LEN:
+                r: PbReader = PbReader(msg.buf, f.start, f.end)
+                while r.pos < r.end and r.err == ERR_OK:
+                    out.append(r.varint())
+                if r.err != ERR_OK and msg.err == ERR_OK:
+                    msg.err = r.err
+        i += 1
+    return out
+
+
+def pb_get_repeated_sint64(msg: PbMessage, number: int) -> list[int]:
+    """Repeated `sint32`/`sint64` (ZigZag) values."""
+    raw: list[int] = pb_get_repeated_varints(msg, number)
+    out: list[int] = []
+    i: int = 0
+    while i < len(raw):
+        out.append(unzigzag64(raw[i]))
+        i += 1
+    return out
+
+
+def pb_get_repeated_int32(msg: PbMessage, number: int) -> list[int]:
+    """Repeated `int32` values (each truncated to 32 bits and sign-extended)."""
+    raw: list[int] = pb_get_repeated_varints(msg, number)
+    out: list[int] = []
+    i: int = 0
+    while i < len(raw):
+        v: int = raw[i] & 4294967295
+        if v >= 2147483648:
+            v -= 4294967296
+        out.append(v)
+        i += 1
+    return out
+
+
+def pb_get_repeated_fixed32(msg: PbMessage, number: int) -> list[int]:
+    """Repeated `fixed32` values (0..2**32-1), packed or not."""
+    out: list[int] = []
+    i: int = 0
+    while i < len(msg.fields):
+        f: PbField = msg.fields[i]
+        if f.number == number:
+            if f.wire == WIRE_I32:
+                out.append(f.v)
+            elif f.wire == WIRE_LEN:
+                if (f.end - f.start) % 4 != 0:
+                    if msg.err == ERR_OK:
+                        msg.err = ERR_TRUNCATED
+                else:
+                    j: int = f.start
+                    while j < f.end:
+                        out.append(get_u32_le(msg.buf, j))
+                        j += 4
+        i += 1
+    return out
+
+
+def pb_get_repeated_fixed64(msg: PbMessage, number: int) -> list[int]:
+    """Repeated `fixed64`/`sfixed64` values as 64-bit patterns, packed or not."""
+    out: list[int] = []
+    i: int = 0
+    while i < len(msg.fields):
+        f: PbField = msg.fields[i]
+        if f.number == number:
+            if f.wire == WIRE_I64:
+                out.append(f.v)
+            elif f.wire == WIRE_LEN:
+                if (f.end - f.start) % 8 != 0:
+                    if msg.err == ERR_OK:
+                        msg.err = ERR_TRUNCATED
+                else:
+                    j: int = f.start
+                    while j < f.end:
+                        out.append(get_u64_le(msg.buf, j))
+                        j += 8
+        i += 1
+    return out
+
+
+def pb_get_repeated_doubles(msg: PbMessage, number: int) -> list[float]:
+    """Repeated `double` values, packed or not."""
+    bits: list[int] = pb_get_repeated_fixed64(msg, number)
+    out: list[float] = []
+    i: int = 0
+    while i < len(bits):
+        out.append(__float_from_bits(bits[i]))
+        i += 1
+    return out
+
+
+def pb_get_repeated_floats(msg: PbMessage, number: int) -> list[float]:
+    """Repeated `float` values (widened), packed or not."""
+    bits: list[int] = pb_get_repeated_fixed32(msg, number)
+    out: list[float] = []
+    i: int = 0
+    while i < len(bits):
+        out.append(f32_from_bits(bits[i]))
+        i += 1
+    return out
+
+
+def pb_get_repeated_strings(msg: PbMessage, number: int) -> list[str]:
+    """Every `string` occurrence of field `number`, in order."""
+    out: list[str] = []
+    i: int = 0
+    while i < len(msg.fields):
+        f: PbField = msg.fields[i]
+        if f.number == number and f.wire == WIRE_LEN:
+            out.append(utf8_decode(_copy_range(msg.buf, f.start, f.end)))
+        i += 1
+    return out
+
+
+def pb_count_len(msg: PbMessage, number: int) -> int:
+    """How many length-delimited occurrences of field `number` exist (repeated bytes/string/message)."""
+    n: int = 0
+    i: int = 0
+    while i < len(msg.fields):
+        if msg.fields[i].number == number and msg.fields[i].wire == WIRE_LEN:
+            n += 1
+        i += 1
+    return n
+
+
+def pb_get_len_at(msg: PbMessage, number: int, index: int) -> list[int]:
+    """The payload of the `index`-th (0-based) length-delimited occurrence of field `number`."""
+    seen: int = 0
+    i: int = 0
+    while i < len(msg.fields):
+        f: PbField = msg.fields[i]
+        if f.number == number and f.wire == WIRE_LEN:
+            if seen == index:
+                return _copy_range(msg.buf, f.start, f.end)
+            seen += 1
+        i += 1
+    return []
+
+
+# ---------------------------------------------------------------- builders --
+
+
+def _own(msg: PbMessage) -> None:
+    if msg.shared:
+        msg.buf = _copy_range(msg.buf, 0, len(msg.buf))
+        msg.shared = False
+
+
+def _add_len(msg: PbMessage, number: int, payload: list[int]) -> None:
+    _own(msg)
+    f: PbField = PbField(number, WIRE_LEN)
+    f.start = len(msg.buf)
+    msg.buf.extend(payload)
+    f.end = len(msg.buf)
+    msg.fields.append(f)
+
+
+def pb_add_varint(msg: PbMessage, number: int, v: int) -> None:
+    """Append a varint field (`int32`, `int64`, `uint32`, `uint64`, enum). A negative `v` is the
+    10-byte two's-complement form, which is what protobuf does for negative `int32` too."""
+    f: PbField = PbField(number, WIRE_VARINT)
+    f.v = v
+    msg.fields.append(f)
+
+
+def pb_add_sint(msg: PbMessage, number: int, v: int) -> None:
+    """Append a `sint32` or `sint64` field (ZigZag)."""
+    f: PbField = PbField(number, WIRE_VARINT)
+    f.v = zigzag64(v)
+    msg.fields.append(f)
+
+
+def pb_add_bool(msg: PbMessage, number: int, flag: bool) -> None:
+    """Append a `bool` field."""
+    f: PbField = PbField(number, WIRE_VARINT)
+    if flag:
+        f.v = 1
+    msg.fields.append(f)
+
+
+def pb_add_fixed32(msg: PbMessage, number: int, v: int) -> None:
+    """Append a `fixed32`/`sfixed32` field (low 32 bits of `v`)."""
+    f: PbField = PbField(number, WIRE_I32)
+    f.v = v & 4294967295
+    msg.fields.append(f)
+
+
+def pb_add_fixed64(msg: PbMessage, number: int, v: int) -> None:
+    """Append a `fixed64`/`sfixed64` field."""
+    f: PbField = PbField(number, WIRE_I64)
+    f.v = v
+    msg.fields.append(f)
+
+
+def pb_add_double(msg: PbMessage, number: int, x: float) -> None:
+    """Append a `double` field."""
+    f: PbField = PbField(number, WIRE_I64)
+    f.v = __float_bits(x)
+    msg.fields.append(f)
+
+
+def pb_add_float(msg: PbMessage, number: int, x: float) -> None:
+    """Append a `float` field."""
+    f: PbField = PbField(number, WIRE_I32)
+    f.v = f32_bits(x)
+    msg.fields.append(f)
+
+
+def pb_add_bytes(msg: PbMessage, number: int, data: list[int]) -> None:
+    """Append a `bytes` field."""
+    _add_len(msg, number, data)
+
+
+def pb_add_string(msg: PbMessage, number: int, s: str) -> None:
+    """Append a `string` field (UTF-8; NUL is allowed)."""
+    _add_len(msg, number, utf8_encode(s))
+
+
+def pb_add_message(msg: PbMessage, number: int, sub: PbMessage) -> None:
+    """Append `sub` as an embedded message."""
+    _add_len(msg, number, pb_encode(sub))
+
+
+def pb_add_group(msg: PbMessage, number: int, sub: PbMessage) -> None:
+    """Append `sub` as a (deprecated) group field."""
+    _own(msg)
+    f: PbField = PbField(number, WIRE_SGROUP)
+    f.start = len(msg.buf)
+    msg.buf.extend(pb_encode(sub))
+    f.end = len(msg.buf)
+    msg.fields.append(f)
+
+
+def pb_add_packed_varints(msg: PbMessage, number: int, values: list[int]) -> None:
+    """Append a packed repeated varint field (nothing for an empty list)."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_varint(body, values[i])
+        i += 1
+    _add_len(msg, number, body)
+
+
+def pb_add_packed_sints(msg: PbMessage, number: int, values: list[int]) -> None:
+    """Append a packed repeated `sint32`/`sint64` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_varint(body, zigzag64(values[i]))
+        i += 1
+    _add_len(msg, number, body)
+
+
+def pb_add_packed_fixed32(msg: PbMessage, number: int, values: list[int]) -> None:
+    """Append a packed repeated `fixed32`/`sfixed32` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_u32_le(body, values[i])
+        i += 1
+    _add_len(msg, number, body)
+
+
+def pb_add_packed_fixed64(msg: PbMessage, number: int, values: list[int]) -> None:
+    """Append a packed repeated `fixed64`/`sfixed64` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_u64_le(body, values[i])
+        i += 1
+    _add_len(msg, number, body)
+
+
+def pb_add_packed_doubles(msg: PbMessage, number: int, values: list[float]) -> None:
+    """Append a packed repeated `double` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_u64_le(body, __float_bits(values[i]))
+        i += 1
+    _add_len(msg, number, body)
+
+
+def pb_add_packed_floats(msg: PbMessage, number: int, values: list[float]) -> None:
+    """Append a packed repeated `float` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_u32_le(body, f32_bits(values[i]))
+        i += 1
+    _add_len(msg, number, body)
+
+
+def pb_dump(msg: PbMessage) -> str:
+    """One line per field for debugging: `number:wire:value` with length-delimited payloads in hex."""
+    parts: list[str] = []
+    i: int = 0
+    while i < len(msg.fields):
+        f: PbField = msg.fields[i]
+        if f.wire == WIRE_LEN or f.wire == WIRE_SGROUP:
+            parts.append(str(f.number) + ":" + str(f.wire) + ":" + bytes_to_hex(_copy_range(msg.buf, f.start, f.end)))
+        else:
+            parts.append(str(f.number) + ":" + str(f.wire) + ":" + u64_to_text(f.v))
+        i += 1
+    return " ".join(parts)

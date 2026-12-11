@@ -1,0 +1,782 @@
+﻿"""Differential test generator for tigr-protobuf.
+
+Run:  daomai run --path <tigr-protobuf> --path <tigr-binformat> gen.tg <workdir>
+
+Writes into <workdir>:
+  cases.txt       SPEC<TAB>TIGR_HEX            typed `Everything` messages (see README in run_diff.ps1)
+  raw.txt         HEX per line, `-` = empty    inputs for accept/reject decisions on an empty message
+  raw_labels.txt  one category label per raw.txt line
+  utf8.txt        HEX per line                 messages with a string field 14 / Nested.y of arbitrary bytes
+
+Schema `Everything` (proto3): 1 int32 a; 2 int64 b; 3 uint32 c; 4 uint64 d; 5 sint32 e; 6 sint64 f; 7 bool g;
+8 fixed32 h; 9 fixed64 i; 10 sfixed32 j; 11 sfixed64 k; 12 float l; 13 double m; 14 string n; 15 bytes o;
+16 Nested p {1 int32 x; 2 string y}; 17 repeated int32 q; 18 repeated string r; 19 repeated double s;
+20 repeated sint64 t; 21 repeated fixed32 u; 22 repeated uint64 v; 23 repeated float w (numeric repeated are packed).
+
+SPEC: space separated `letter=value` for set fields only, in field order. Integers are decimal (uint32,
+uint64, fixed32, fixed64 unsigned), bool is 1, float/double are the hex of their bits (8 / 16 digits),
+string and bytes are hex, p is `p=` plus comma separated `x:<dec>` and `y:<hex>` (`p=` alone: present, empty),
+repeated values are comma separated (repeated strings: hex items, an empty item is an empty string).
+"""
+
+import sys
+import fs
+import tigr_protobuf as pb
+from tigr_binformat import bytes_to_hex, hex_to_bytes, u64_to_text, shl64, shr64_logical, wrap_mul64, utf8_encode
+
+I64_MIN: int = -9223372036854775807 - 1
+I64_MAX: int = 9223372036854775807
+
+
+class Rng:
+    """xorshift64* with a fixed seed: the corpus is the same on every run."""
+
+    s: int
+
+    def __init__(self, seed: int) -> None:
+        self.s = seed
+
+    def next(self) -> int:
+        x: int = self.s
+        x = x ^ shr64_logical(x, 12)
+        x = x ^ shl64(x, 25)
+        x = x ^ shr64_logical(x, 27)
+        self.s = x
+        return wrap_mul64(x, 2685821657736338717)
+
+    def below(self, n: int) -> int:
+        return shr64_logical(self.next(), 11) % n
+
+    def chance(self, percent: int) -> bool:
+        return self.below(100) < percent
+
+    def bitsn(self, width: int) -> int:
+        """Random unsigned value of `width` bits (1..63)."""
+        return shr64_logical(self.next(), 64 - width)
+
+
+def pick(rng: Rng, pool: list[int], e: int) -> int:
+    if e >= 0:
+        return pool[e % len(pool)]
+    return pool[rng.below(len(pool))]
+
+
+# ----------------------------------------------------------- value pools --
+
+
+def pool_i32() -> list[int]:
+    return [1, -1, 2147483647, -2147483648, 127, 128, -128, 255, 256, 16383, 16384, 300, -300, 65535, 2, -2]
+
+
+def pool_i64() -> list[int]:
+    return [1, -1, I64_MAX, I64_MIN, 2147483648, -2147483649, 4294967296, 127, 128, 16383, 16384, -128, 72057594037927936, -4611686018427387904]
+
+
+def pool_u32() -> list[int]:
+    return [1, 127, 128, 16383, 16384, 2097152, 268435456, 4294967295, 2147483648]
+
+
+def pool_u64() -> list[int]:
+    return [1, 127, 128, 4294967296, I64_MAX, I64_MIN, -1, -2, 72057594037927936]
+
+
+def pool_f32bits() -> list[int]:
+    return [1065353216, 2147483648, 2139095040, 4286578688, 2143289344, 2143289345, 2139095041, 1, 8388607, 2139095039, 3212836864, 1078530011]
+
+
+def pool_f64bits() -> list[int]:
+    return [4607182418800017408, I64_MIN, 9218868437227405312, -4503599627370496, 9221120237041090560, 9221120237041090561, 9218868437227405313, 1, 4503599627370495, 9218868437227405311, -4616189618054758400, 4614256656552045848]
+
+
+def gen_i32(rng: Rng, e: int) -> int:
+    if e >= 0 or rng.chance(25):
+        return pick(rng, pool_i32(), e)
+    v: int = rng.bitsn(rng.below(31) + 1)
+    if rng.chance(50):
+        v = -v
+    if v == 0:
+        v = 3
+    return v
+
+
+def gen_i64(rng: Rng, e: int) -> int:
+    if e >= 0 or rng.chance(25):
+        return pick(rng, pool_i64(), e)
+    if rng.chance(10):
+        r: int = rng.next()
+        if r == 0:
+            r = 5
+        return r
+    v: int = rng.bitsn(rng.below(63) + 1)
+    if rng.chance(50):
+        v = -v
+    if v == 0:
+        v = 3
+    return v
+
+
+def gen_u32(rng: Rng, e: int) -> int:
+    if e >= 0 or rng.chance(25):
+        return pick(rng, pool_u32(), e)
+    v: int = rng.bitsn(rng.below(32) + 1)
+    if v == 0:
+        v = 7
+    return v
+
+
+def gen_u64(rng: Rng, e: int) -> int:
+    """A 64-bit pattern, nonzero."""
+    if e >= 0 or rng.chance(25):
+        return pick(rng, pool_u64(), e)
+    v: int = rng.bitsn(rng.below(63) + 1)
+    if rng.chance(10):
+        v = rng.next()
+    if v == 0:
+        v = 9
+    return v
+
+
+def quiet32(v: int) -> int:
+    """Set the quiet bit of a signalling binary32 NaN. Go widens float32 to float64 and so quiets them;
+    prost and Tigr keep the bits, which the harness checks elsewhere (see README of run_diff.ps1)."""
+    if (v & 2139095040) == 2139095040 and (v & 8388607) != 0:
+        return v | 4194304
+    return v
+
+
+def gen_f32(rng: Rng, e: int) -> int:
+    if e >= 0 or rng.chance(25):
+        return quiet32(pick(rng, pool_f32bits(), e))
+    v: int = rng.bitsn(32)
+    if v == 0:
+        v = 1
+    return quiet32(v)
+
+
+def gen_f64(rng: Rng, e: int) -> int:
+    if e >= 0 or rng.chance(25):
+        return pick(rng, pool_f64bits(), e)
+    v: int = rng.next()
+    if v == 0:
+        v = 1
+    return v
+
+
+def rand_codepoint(rng: Rng) -> int:
+    k: int = rng.below(10)
+    if k < 5:
+        return rng.below(128)
+    if k < 7:
+        return 128 + rng.below(1920)
+    if k < 9:
+        cp: int = 2048 + rng.below(63488)
+        if cp >= 55296 and cp <= 57343:
+            cp = 4660
+        return cp
+    return 65536 + rng.below(1048576)
+
+
+def gen_text(rng: Rng, e: int, big: bool) -> list[int]:
+    """UTF-8 bytes of a random string (NUL and multi-byte characters included)."""
+    lens: list[int] = [0, 1, 2, 3, 10, 40, 127, 128, 129, 5, 17]
+    n: int = lens[rng.below(len(lens))]
+    if e >= 0:
+        n = lens[e % len(lens)]
+    out: list[int] = []
+    if big and e < 0 and rng.chance(60):
+        bigs: list[int] = [16383, 16384, 16385, 20000]
+        bn: int = bigs[rng.below(4)]
+        i: int = 0
+        while i < bn:
+            out.append(97 + (i % 26))
+            i += 1
+        return out
+    j: int = 0
+    while j < n:
+        out.extend(utf8_encode(chr(rand_codepoint(rng))))
+        j += 1
+    return out
+
+
+def gen_blob(rng: Rng, e: int, big: bool) -> list[int]:
+    lens: list[int] = [0, 1, 2, 3, 10, 40, 127, 128, 129, 5, 17]
+    n: int = lens[rng.below(len(lens))]
+    if e >= 0:
+        n = lens[e % len(lens)]
+    if big and e < 0 and rng.chance(60):
+        bigs: list[int] = [16383, 16384, 16385, 20000]
+        n = bigs[rng.below(4)]
+    out: list[int] = []
+    j: int = 0
+    while j < n:
+        out.append(rng.below(256))
+        j += 1
+    return out
+
+
+def hex32(v: int) -> str:
+    return bytes_to_hex([(v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255])
+
+
+def hex64(v: int) -> str:
+    return bytes_to_hex([(v >> 56) & 255, (v >> 48) & 255, (v >> 40) & 255, (v >> 32) & 255, (v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255])
+
+
+def join_ints(vals: list[int]) -> str:
+    parts: list[str] = []
+    for v in vals:
+        parts.append(str(v))
+    return ",".join(parts)
+
+
+def join_u64(vals: list[int]) -> str:
+    parts: list[str] = []
+    for v in vals:
+        parts.append(u64_to_text(v))
+    return ",".join(parts)
+
+
+def join_h32(vals: list[int]) -> str:
+    parts: list[str] = []
+    for v in vals:
+        parts.append(hex32(v))
+    return ",".join(parts)
+
+
+def join_h64(vals: list[int]) -> str:
+    parts: list[str] = []
+    for v in vals:
+        parts.append(hex64(v))
+    return ",".join(parts)
+
+
+# -------------------------------------------------------------- one case --
+
+
+class Case:
+    spec: str
+    hexed: str
+
+    def __init__(self, spec: str, hexed: str) -> None:
+        self.spec = spec
+        self.hexed = hexed
+
+
+def rep_len(rng: Rng, e: int, big: bool) -> int:
+    if e >= 0:
+        return e % 41
+    if big and rng.chance(3):
+        return 300 + rng.below(200)
+    return rng.below(41)
+
+
+def make_case(rng: Rng, only: str, e: int, big: bool) -> Case:
+    """Build one message. `only` non-empty selects a single field letter (with edge index `e`); else
+    every field is included with probability 35%."""
+    msg: pb.PbMessage = pb.pb_new()
+    toks: list[str] = []
+    letters: str = "abcdefghijklmnopqrstuvw"
+    li: int = 0
+    while li < 23:
+        c: str = letters[li]
+        num: int = li + 1
+        li += 1
+        if only != "":
+            if c != only:
+                continue
+        elif not rng.chance(35):
+            continue
+        if c == "a":
+            v: int = gen_i32(rng, e)
+            pb.pb_add_varint(msg, num, v)
+            toks.append("a=" + str(v))
+        elif c == "b":
+            v = gen_i64(rng, e)
+            pb.pb_add_varint(msg, num, v)
+            toks.append("b=" + str(v))
+        elif c == "c":
+            v = gen_u32(rng, e)
+            pb.pb_add_varint(msg, num, v)
+            toks.append("c=" + str(v))
+        elif c == "d":
+            v = gen_u64(rng, e)
+            pb.pb_add_varint(msg, num, v)
+            toks.append("d=" + u64_to_text(v))
+        elif c == "e":
+            v = gen_i32(rng, e)
+            pb.pb_add_sint(msg, num, v)
+            toks.append("e=" + str(v))
+        elif c == "f":
+            v = gen_i64(rng, e)
+            pb.pb_add_sint(msg, num, v)
+            toks.append("f=" + str(v))
+        elif c == "g":
+            pb.pb_add_bool(msg, num, True)
+            toks.append("g=1")
+        elif c == "h":
+            v = gen_u32(rng, e)
+            pb.pb_add_fixed32(msg, num, v)
+            toks.append("h=" + str(v))
+        elif c == "i":
+            v = gen_u64(rng, e)
+            pb.pb_add_fixed64(msg, num, v)
+            toks.append("i=" + u64_to_text(v))
+        elif c == "j":
+            v = gen_i32(rng, e)
+            pb.pb_add_fixed32(msg, num, v)
+            toks.append("j=" + str(v))
+        elif c == "k":
+            v = gen_i64(rng, e)
+            pb.pb_add_fixed64(msg, num, v)
+            toks.append("k=" + str(v))
+        elif c == "l":
+            v = gen_f32(rng, e)
+            pb.pb_add_fixed32(msg, num, v)
+            toks.append("l=" + hex32(v))
+        elif c == "m":
+            v = gen_f64(rng, e)
+            pb.pb_add_fixed64(msg, num, v)
+            toks.append("m=" + hex64(v))
+        elif c == "n":
+            data: list[int] = gen_text(rng, e, big)
+            if len(data) == 0:
+                data.append(65)
+            pb.pb_add_bytes(msg, num, data)
+            toks.append("n=" + bytes_to_hex(data))
+        elif c == "o":
+            blob: list[int] = gen_blob(rng, e, big)
+            if len(blob) == 0:
+                blob.append(0)
+            pb.pb_add_bytes(msg, num, blob)
+            toks.append("o=" + bytes_to_hex(blob))
+        elif c == "p":
+            sub: pb.PbMessage = pb.pb_new()
+            sparts: list[str] = []
+            mode: int = rng.below(4)
+            if e >= 0:
+                mode = e % 4
+            if mode == 1 or mode == 3:
+                xv: int = gen_i32(rng, -1)
+                pb.pb_add_varint(sub, 1, xv)
+                sparts.append("x:" + str(xv))
+            if mode == 2 or mode == 3:
+                yb: list[int] = gen_text(rng, -1, False)
+                if len(yb) == 0:
+                    yb.append(66)
+                pb.pb_add_bytes(sub, 2, yb)
+                sparts.append("y:" + bytes_to_hex(yb))
+            pb.pb_add_message(msg, num, sub)
+            toks.append("p=" + ",".join(sparts))
+        elif c == "q":
+            n1: int = rep_len(rng, e, big)
+            if n1 > 0:
+                vals: list[int] = []
+                k: int = 0
+                while k < n1:
+                    vals.append(gen_i32(rng, -1))
+                    k += 1
+                pb.pb_add_packed_varints(msg, num, vals)
+                toks.append("q=" + join_ints(vals))
+        elif c == "r":
+            n2: int = rep_len(rng, e, False)
+            if n2 > 0:
+                items: list[str] = []
+                k2: int = 0
+                while k2 < n2:
+                    sb: list[int] = []
+                    if not rng.chance(20):
+                        sb = gen_text(rng, -1, False)
+                    pb.pb_add_bytes(msg, num, sb)
+                    items.append(bytes_to_hex(sb))
+                    k2 += 1
+                toks.append("r=" + ",".join(items))
+        elif c == "s":
+            n3: int = rep_len(rng, e, big)
+            if n3 > 0:
+                dv: list[int] = []
+                k3: int = 0
+                while k3 < n3:
+                    if rng.chance(30):
+                        dv.append(pick(rng, pool_f64bits(), -1))
+                    else:
+                        dv.append(rng.next())
+                    k3 += 1
+                pb.pb_add_packed_fixed64(msg, num, dv)
+                toks.append("s=" + join_h64(dv))
+        elif c == "t":
+            n4: int = rep_len(rng, e, big)
+            if n4 > 0:
+                tv: list[int] = []
+                k4: int = 0
+                while k4 < n4:
+                    tv.append(gen_i64(rng, -1))
+                    if rng.chance(10):
+                        tv.append(0)
+                    k4 += 1
+                pb.pb_add_packed_sints(msg, num, tv)
+                toks.append("t=" + join_ints(tv))
+        elif c == "u":
+            n5: int = rep_len(rng, e, big)
+            if n5 > 0:
+                uv: list[int] = []
+                k5: int = 0
+                while k5 < n5:
+                    uv.append(rng.bitsn(32))
+                    k5 += 1
+                pb.pb_add_packed_fixed32(msg, num, uv)
+                toks.append("u=" + join_ints(uv))
+        elif c == "v":
+            n6: int = rep_len(rng, e, big)
+            if n6 > 0:
+                vv: list[int] = []
+                k6: int = 0
+                while k6 < n6:
+                    if rng.chance(15):
+                        vv.append(0)
+                    else:
+                        vv.append(gen_u64(rng, -1))
+                    k6 += 1
+                pb.pb_add_packed_varints(msg, num, vv)
+                toks.append("v=" + join_u64(vv))
+        else:
+            n7: int = rep_len(rng, e, big)
+            if n7 > 0:
+                wv: list[int] = []
+                k7: int = 0
+                while k7 < n7:
+                    if rng.chance(30):
+                        wv.append(quiet32(pick(rng, pool_f32bits(), -1)))
+                    else:
+                        wv.append(quiet32(rng.bitsn(32)))
+                    k7 += 1
+                pb.pb_add_packed_fixed32(msg, num, wv)
+                toks.append("w=" + join_h32(wv))
+    return Case(" ".join(toks), bytes_to_hex(pb.pb_encode(msg)))
+
+
+# ------------------------------------------------------------------ raw --
+
+
+class Raw:
+    labels: list[str]
+    lines: list[str]
+
+    def __init__(self) -> None:
+        self.labels = []
+        self.lines = []
+
+    def add(self, label: str, data: list[int]) -> None:
+        self.labels.append(label)
+        if len(data) == 0:
+            self.lines.append("-")
+        else:
+            self.lines.append(bytes_to_hex(data))
+
+
+def varint_bytes(v: int) -> list[int]:
+    out: list[int] = []
+    pb.put_varint(out, v)
+    return out
+
+
+def key_bytes(field: int, wire: int) -> list[int]:
+    return varint_bytes((field << 3) | wire)
+
+
+def repeat_byte(b: int, n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(b)
+        i += 1
+    return out
+
+
+def group_msg(depth: int, close_wrong_at: int, drop_end: bool) -> list[int]:
+    """Nested start groups `depth` deep with a varint field inside; optionally one end group has the wrong number
+    (`close_wrong_at` > 0 is the level, 1 = innermost) or the outermost end is dropped."""
+    out: list[int] = []
+    i: int = 0
+    while i < depth:
+        out.extend(key_bytes((i % 7) + 1, 3))
+        i += 1
+    out.extend(key_bytes(9, 0))
+    out.append(5)
+    j: int = depth - 1
+    while j >= 0:
+        level: int = depth - j
+        f: int = (j % 7) + 1
+        if level == close_wrong_at:
+            f = f + 8
+        if drop_end and j == 0:
+            j -= 1
+            continue
+        out.extend(key_bytes(f, 4))
+        j -= 1
+    return out
+
+
+def handcrafted(raw: Raw) -> None:
+    k: int = 1
+    while k <= 12:
+        raw.add("varint-long", [8] + repeat_byte(128, k) + [0])
+        raw.add("varint-long-nonzero", [8] + repeat_byte(128, k) + [1])
+        k += 1
+    raw.add("varint-10th", [8] + repeat_byte(255, 9) + [1])
+    raw.add("varint-10th", [8] + repeat_byte(255, 9) + [2])
+    raw.add("varint-10th", [8] + repeat_byte(255, 9) + [127])
+    raw.add("varint-10th", [8] + repeat_byte(128, 9) + [1])
+    raw.add("varint-10th", [8] + repeat_byte(255, 9) + [129, 0])
+    raw.add("varint-10th", [8] + repeat_byte(255, 10))
+    raw.add("varint-trunc", [8, 128])
+    raw.add("varint-trunc", [8] + repeat_byte(255, 9))
+    raw.add("key-long", repeat_byte(128, 9) + [1])
+    raw.add("key-long", [136, 0, 1])
+    raw.add("key-long", [136, 128, 0, 1])
+    raw.add("key-max", [248, 255, 255, 255, 15, 0])
+    raw.add("key-max", [250, 255, 255, 255, 15, 0])
+    raw.add("key-over", [128, 128, 128, 128, 16, 0])
+    raw.add("key-over", [248, 255, 255, 255, 31, 0])
+    raw.add("key-over", repeat_byte(255, 9) + [1])
+    w: int = 6
+    while w <= 7:
+        f: int = 1
+        while f <= 3:
+            raw.add("wire67", key_bytes(f, w) + [0])
+            raw.add("wire67", key_bytes(f, w))
+            f += 1
+        w += 1
+    raw.add("field0", [0, 0])
+    raw.add("field0", [2, 0])
+    raw.add("field0", [1, 1, 2, 3, 4, 5, 6, 7, 8])
+    raw.add("field0", [5, 1, 2, 3, 4])
+    raw.add("field0", [0])
+    raw.add("field0", [3])
+    raw.add("fixed-trunc", [13, 1, 2, 3])
+    raw.add("fixed-trunc", [13, 1, 2, 3, 4])
+    raw.add("fixed-trunc", [9, 1, 2, 3, 4, 5, 6, 7])
+    raw.add("fixed-trunc", [9, 1, 2, 3, 4, 5, 6, 7, 8])
+    raw.add("fixed-trunc", [13])
+    raw.add("len-beyond", [10, 5, 97, 98])
+    raw.add("len-beyond", [10, 2, 97, 98])
+    raw.add("len-beyond", [10, 1, 97, 98])
+    raw.add("len-beyond", [10] + repeat_byte(255, 9) + [1])
+    raw.add("len-beyond", [10] + repeat_byte(128, 9) + [1])
+    raw.add("len-beyond", [10] + repeat_byte(255, 4) + [15])
+    raw.add("len-beyond", [10, 128])
+    raw.add("len-beyond", [10])
+    raw.add("len-zero", [10, 0])
+    raw.add("len-zero", [10, 0, 18, 0, 26, 0])
+    raw.add("empty", [])
+    raw.add("groups", [11, 12])
+    raw.add("groups", [11, 8, 1, 12])
+    raw.add("groups", [11, 10, 2, 97, 98, 12])
+    raw.add("groups", [11, 13, 1, 2, 3, 4, 12])
+    raw.add("groups", [11, 17, 1, 2, 3, 4, 5, 6, 7, 8, 12])
+    raw.add("groups", [12])
+    raw.add("groups", [11])
+    raw.add("groups", [11, 20])
+    raw.add("groups", [11, 20, 8, 1])
+    raw.add("groups", [11, 19])
+    raw.add("groups", [11, 11, 12, 12])
+    raw.add("groups", [11, 11, 12])
+    raw.add("groups", [11, 11, 20, 12])
+    raw.add("groups", [11, 19, 20])
+    raw.add("groups", [11, 18, 0, 12])
+    raw.add("groups", [11, 10, 5, 97, 12])
+    raw.add("groups", [11, 8, 128, 12])
+    raw.add("groups", [11, 0, 12])
+    raw.add("groups", [11, 14, 12])
+    raw.add("groups", [8, 1, 11, 12, 8, 2])
+    raw.add("groups", [11, 12, 12])
+    raw.add("groups", [11, 4, 12])
+    raw.add("groups", [1, 11, 12, 12])
+    depths: list[int] = [1, 2, 3, 10, 50, 90]
+    for d in depths:
+        raw.add("groups-depth", group_msg(d, 0, False))
+        raw.add("groups-depth-bad", group_msg(d, 1, False))
+        raw.add("groups-depth-bad", group_msg(d, d, False))
+        raw.add("groups-depth-bad", group_msg(d, 0, True))
+    raw.add("groups-depth-bad", group_msg(50, 25, False))
+    # past the recursion limits: prost 100, Tigr default 100, Go 10000 (differences are expected here)
+    raw.add("groups-deep", group_msg(150, 0, False))
+    raw.add("groups-deep", group_msg(300, 0, False))
+    # a length-delimited field is opaque when unknown: nesting inside it is never inspected
+    inner: list[int] = group_msg(5, 0, False)
+    raw.add("len-opaque", [10, len(inner)] + inner)
+    raw.add("len-opaque", [10, 3, 255, 255, 255])
+    raw.add("ok-misc", [8, 1, 16, 2, 25, 1, 2, 3, 4, 5, 6, 7, 8, 45, 1, 2, 3, 4, 10, 1, 120])
+    raw.add("ok-misc", [248, 255, 255, 255, 15, 5])
+    raw.add("ok-misc", [128, 128, 128, 128, 8, 0])
+    raw.add("ok-misc", [8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1])
+
+
+def mutations(rng: Rng, raw: Raw, shorts: list[str]) -> None:
+    ns: int = len(shorts)
+    # every prefix of 25 short messages
+    si: int = 0
+    while si < ns and si < 25:
+        b: list[int] = hex_to_bytes(shorts[si])
+        cut: int = 0
+        while cut < len(b):
+            raw.add("trunc", b[0:cut])
+            cut += 1
+        si += 1
+    # byte flips
+    n: int = 0
+    while n < 2000:
+        b2: list[int] = hex_to_bytes(shorts[rng.below(ns)])
+        if len(b2) > 0:
+            at: int = rng.below(len(b2))
+            b2[at] = b2[at] ^ (1 + rng.below(255))
+            if rng.chance(20):
+                at2: int = rng.below(len(b2))
+                b2[at2] = rng.below(256)
+            raw.add("flip", b2)
+        n += 1
+    # continuation bytes inserted
+    n = 0
+    while n < 500:
+        b3: list[int] = hex_to_bytes(shorts[rng.below(ns)])
+        at3: int = rng.below(len(b3) + 1)
+        ins: list[int] = repeat_byte(128, 1 + rng.below(11))
+        raw.add("cont", b3[0:at3] + ins + b3[at3:])
+        n += 1
+    # a byte removed or duplicated
+    n = 0
+    while n < 400:
+        b4: list[int] = hex_to_bytes(shorts[rng.below(ns)])
+        if len(b4) > 1:
+            at4: int = rng.below(len(b4))
+            if rng.chance(50):
+                raw.add("drop", b4[0:at4] + b4[at4 + 1:])
+            else:
+                raw.add("dup", b4[0:at4 + 1] + b4[at4:])
+        n += 1
+    # random garbage
+    n = 0
+    while n < 1000:
+        g: list[int] = []
+        cnt: int = 1 + rng.below(24)
+        k: int = 0
+        while k < cnt:
+            g.append(rng.below(256))
+            k += 1
+        raw.add("random", g)
+        n += 1
+
+
+def utf8_cases(rng: Rng) -> list[str]:
+    """Messages whose string field 14 (and Nested.y in field 16) carry the given bytes."""
+    payloads: list[list[int]] = []
+    payloads.append([])
+    payloads.append([97, 98, 99])
+    payloads.append([0])
+    payloads.append([208, 190, 209, 128])
+    payloads.append([226, 130, 172])
+    payloads.append([240, 159, 152, 128])
+    payloads.append([239, 191, 190])
+    payloads.append([239, 187, 191])
+    payloads.append([244, 143, 191, 191])
+    payloads.append([237, 159, 191])
+    payloads.append([238, 128, 128])
+    payloads.append([128])
+    payloads.append([191])
+    payloads.append([192, 175])
+    payloads.append([193, 191])
+    payloads.append([224, 128, 175])
+    payloads.append([224, 159, 191])
+    payloads.append([237, 160, 128])
+    payloads.append([237, 191, 191])
+    payloads.append([240, 128, 128, 175])
+    payloads.append([240, 143, 191, 191])
+    payloads.append([244, 144, 128, 128])
+    payloads.append([245, 128, 128, 128])
+    payloads.append([248, 136, 128, 128, 128])
+    payloads.append([252, 132, 128, 128, 128, 128])
+    payloads.append([255])
+    payloads.append([254])
+    payloads.append([226, 130])
+    payloads.append([226])
+    payloads.append([240, 159, 152])
+    payloads.append([97, 226, 130, 99])
+    payloads.append([97, 128, 98])
+    payloads.append([208, 208, 190])
+    payloads.append([226, 130, 172, 128])
+    n: int = 0
+    while n < 400:
+        p: list[int] = []
+        cnt: int = 1 + rng.below(8)
+        k: int = 0
+        while k < cnt:
+            if rng.chance(50):
+                p.append(rng.below(256))
+            else:
+                p.extend(utf8_encode(chr(rand_codepoint(rng))))
+            k += 1
+        payloads.append(p)
+        n += 1
+    out: list[str] = []
+    for pl in payloads:
+        m1: pb.PbMessage = pb.pb_new()
+        pb.pb_add_bytes(m1, 14, pl)
+        out.append(bytes_to_hex(pb.pb_encode(m1)))
+        sub: pb.PbMessage = pb.pb_new()
+        pb.pb_add_bytes(sub, 2, pl)
+        m2: pb.PbMessage = pb.pb_new()
+        pb.pb_add_message(m2, 16, sub)
+        out.append(bytes_to_hex(pb.pb_encode(m2)))
+        m3: pb.PbMessage = pb.pb_new()
+        pb.pb_add_bytes(m3, 18, pl)
+        pb.pb_add_bytes(m3, 18, [97])
+        out.append(bytes_to_hex(pb.pb_encode(m3)))
+    return out
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("usage: gen.tg <workdir>")
+        return 2
+    work: str = sys.argv[1]
+    rng: Rng = Rng(88172645463325252)
+    lines: list[str] = []
+    shorts: list[str] = []
+    lines.append("\t")
+    letters: str = "abcdefghijklmnopqrstuvw"
+    li: int = 0
+    while li < 23:
+        e: int = 0
+        while e < 14:
+            c1: Case = make_case(rng, letters[li], e, False)
+            lines.append(c1.spec + "\t" + c1.hexed)
+            e += 1
+        li += 1
+    total: int = 3000
+    n: int = len(lines)
+    while n < total:
+        c2: Case = make_case(rng, "", -1, n % 40 == 0)
+        lines.append(c2.spec + "\t" + c2.hexed)
+        if len(c2.hexed) > 0 and len(c2.hexed) <= 120:
+            shorts.append(c2.hexed)
+        n += 1
+    fs.write_text(work + "/cases.txt", "\n".join(lines) + "\n")
+    raw: Raw = Raw()
+    k: int = 0
+    while k < len(shorts) and k < 500:
+        raw.add("valid", hex_to_bytes(shorts[k]))
+        k += 1
+    full: int = 0
+    while full < 150:
+        raw.add("valid-long", hex_to_bytes(lines[full * 17 % len(lines)].split("\t")[1]))
+        full += 1
+    handcrafted(raw)
+    mutations(rng, raw, shorts)
+    fs.write_text(work + "/raw.txt", "\n".join(raw.lines) + "\n")
+    fs.write_text(work + "/raw_labels.txt", "\n".join(raw.labels) + "\n")
+    u8: list[str] = utf8_cases(rng)
+    fs.write_text(work + "/utf8.txt", "\n".join(u8) + "\n")
+    print("cases=" + str(len(lines)) + " raw=" + str(len(raw.lines)) + " utf8=" + str(len(u8)))
+    return 0
+
+
+sys.exit(main())

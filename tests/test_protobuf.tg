@@ -1,0 +1,227 @@
+﻿# Known-answer tests for tigr-protobuf. Run from the repository root:
+#   daomai run --path . --path ../tigr-binformat tests/test_protobuf.tg
+import sys
+import tigr_protobuf as pb
+import tigr_binformat as bf
+
+
+class T:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def check(self, name: str, cond: bool) -> None:
+        if cond:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+    def eq_hex(self, name: str, got: list[int], want: str) -> None:
+        h: str = bf.bytes_to_hex(got)
+        if h == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + " got=" + h + " want=" + want)
+
+    def eq_int(self, name: str, got: int, want: int) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+
+    def eq_str(self, name: str, got: str, want: str) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + " got=" + got + " want=" + want)
+
+
+def varint_hex(v: int) -> str:
+    out: list[int] = []
+    pb.put_varint(out, v)
+    return bf.bytes_to_hex(out)
+
+
+def nested_groups(depth: int) -> list[int]:
+    """Start group 1, `depth` times nested, then the matching end groups."""
+    out: list[int] = []
+    i: int = 0
+    while i < depth:
+        out.append(11)
+        i += 1
+    while i > 0:
+        out.append(12)
+        i -= 1
+    return out
+
+
+t: T = T()
+
+# --- varints (protobuf.dev encoding guide, Go protowire and prost vectors) ---------------
+t.eq_str("varint 0", varint_hex(0), "00")
+t.eq_str("varint 1", varint_hex(1), "01")
+t.eq_str("varint 127", varint_hex(127), "7f")
+t.eq_str("varint 128", varint_hex(128), "8001")
+t.eq_str("varint 150", varint_hex(150), "9601")
+t.eq_str("varint 300", varint_hex(300), "ac02")
+t.eq_str("varint 16383", varint_hex(16383), "ff7f")
+t.eq_str("varint 16384", varint_hex(16384), "808001")
+t.eq_str("varint i64 max", varint_hex(9223372036854775807), "ffffffffffffffff7f")
+t.eq_str("varint -1 is ten bytes", varint_hex(-1), "ffffffffffffffffff01")
+t.eq_str("varint i64 min", varint_hex(-9223372036854775807 - 1), "80808080808080808001")
+t.eq_int("varint_size", pb.varint_size(300), 2)
+t.eq_int("varint_size neg", pb.varint_size(-5), 10)
+t.eq_int("zigzag 0", pb.zigzag64(0), 0)
+t.eq_int("zigzag -1", pb.zigzag64(-1), 1)
+t.eq_int("zigzag 1", pb.zigzag64(1), 2)
+t.eq_int("zigzag -2", pb.zigzag64(-2), 3)
+t.eq_int("zigzag i64 max", pb.zigzag64(9223372036854775807), -2)
+t.eq_int("zigzag i64 min", pb.zigzag64(-9223372036854775807 - 1), -1)
+t.eq_int("unzigzag", pb.unzigzag64(pb.zigzag64(-123456789012345)), -123456789012345)
+t.eq_int("unzigzag min", pb.unzigzag64(-1), -9223372036854775807 - 1)
+t.eq_int("zigzag32 -1", pb.zigzag32(-1), 1)
+t.eq_int("zigzag32 int32 min", pb.zigzag32(-2147483648), 4294967295)
+t.eq_int("unzigzag32", pb.unzigzag32(4294967295), -2147483648)
+
+# --- the encoding guide's examples ---------------------------------------------------
+a: list[int] = []
+pb.field_varint_bytes(a, 1, 150)
+t.eq_hex("guide: field 1 = 150", a, "089601")
+b: list[int] = []
+pb.field_len_bytes(b, 2, bf.utf8_encode("testing"))
+t.eq_hex("guide: field 2 = testing", b, "120774657374696e67")
+c: list[int] = []
+pb.field_packed_varints_bytes(c, 4, [3, 270, 86942])
+t.eq_hex("guide: packed 3 270 86942", c, "2206038e029ea705")
+d: list[int] = []
+pb.field_int32_bytes(d, 1, -1)
+t.eq_hex("negative int32", d, "08ffffffffffffffffff01")
+e: list[int] = []
+pb.field_sint_bytes(e, 1, -1)
+t.eq_hex("sint -1", e, "0801")
+f: list[int] = []
+pb.field_fixed32_bytes(f, 1, 1)
+pb.field_fixed64_bytes(f, 2, -1)
+pb.field_double_bytes(f, 3, bf.f64_from_bits(4609434218613702656))
+pb.field_float_bytes(f, 4, bf.f64_from_bits(4609434218613702656))
+t.eq_hex("fixed", f, "0d01000000" + "11ffffffffffffffff" + "19000000000000f83f" + "250000c03f")
+
+# --- the schema-light message ----------------------------------------------------------
+m: pb.PbMessage = pb.pb_new()
+pb.pb_add_varint(m, 1, 150)
+pb.pb_add_string(m, 2, "testing")
+pb.pb_add_varint(m, 3, -1)
+pb.pb_add_sint(m, 4, -9223372036854775807 - 1)
+pb.pb_add_packed_varints(m, 5, [3, 270, 86942])
+pb.pb_add_double(m, 6, bf.f64_from_bits(4609434218613702656))
+pb.pb_add_bool(m, 7, True)
+pb.pb_add_bytes(m, 8, bf.hex_to_bytes("00ff00"))
+pb.pb_add_fixed32(m, 9, 4294967295)
+pb.pb_add_float(m, 10, bf.f64_from_bits(-4610560118520545280))
+sub: pb.PbMessage = pb.pb_new()
+pb.pb_add_string(sub, 1, "in")
+pb.pb_add_varint(sub, 2, 7)
+pb.pb_add_message(m, 11, sub)
+wire: list[int] = pb.pb_encode(m)
+back: pb.PbMessage = pb.pb_decode(wire)
+t.eq_int("decode err", back.err, 0)
+t.eq_int("decode field count", pb.pb_field_count(back), 11)
+t.eq_hex("re-encode is identical", pb.pb_encode(back), bf.bytes_to_hex(wire))
+t.eq_int("get varint", pb.pb_get_varint(back, 1), 150)
+t.eq_str("get string", pb.pb_get_string(back, 2), "testing")
+t.eq_int("get int32 -1", pb.pb_get_int32(back, 3), -1)
+t.eq_int("get varint -1 pattern", pb.pb_get_varint(back, 3), -1)
+t.eq_int("get sint64 min", pb.pb_get_sint64(back, 4), -9223372036854775807 - 1)
+t.eq_int("packed count", len(pb.pb_get_repeated_varints(back, 5)), 3)
+t.eq_int("packed[2]", pb.pb_get_repeated_varints(back, 5)[2], 86942)
+t.eq_int("get double", bf.f64_bits(pb.pb_get_double(back, 6)), 4609434218613702656)
+t.check("get bool", pb.pb_get_bool(back, 7))
+t.eq_hex("get bytes with NUL", pb.pb_get_bytes(back, 8), "00ff00")
+t.eq_int("get fixed32", pb.pb_get_fixed32(back, 9), 4294967295)
+t.eq_int("get sfixed32", pb.pb_get_sfixed32(back, 9), -1)
+t.eq_int("get float", bf.f64_bits(pb.pb_get_float(back, 10)), -4610560118520545280)
+inner: pb.PbMessage = pb.pb_get_message(back, 11)
+t.eq_str("nested string", pb.pb_get_string(inner, 1), "in")
+t.eq_int("nested varint", pb.pb_get_varint(inner, 2), 7)
+t.eq_int("absent default", pb.pb_get_varint(back, 99, 42), 42)
+t.check("has", pb.pb_has(back, 11) and not pb.pb_has(back, 12))
+t.eq_int("unknown numbers", len(pb.pb_unknown_numbers(back, [1, 2, 3])), 8)
+
+# --- proto3 semantics: last wins, mixed packed and unpacked, merged messages, wrong wire type ---------
+mixed: list[int] = bf.hex_to_bytes("08010801" + "0a020203" + "0804" + "0a0105" + "0a0b0c")
+mm: pb.PbMessage = pb.pb_decode(bf.hex_to_bytes("0801080a1002"))
+t.eq_int("last wins", pb.pb_get_varint(mm, 1), 10)
+t.eq_int("wrong wire type ignored", pb.pb_get_varint(mm, 2, 77), 2)
+mm2: pb.PbMessage = pb.pb_decode(bf.hex_to_bytes("2002" + "2203030405" + "2006"))
+t.eq_int("packed+unpacked count", len(pb.pb_get_repeated_varints(mm2, 4)), 5)
+t.eq_int("packed+unpacked order", pb.pb_get_repeated_varints(mm2, 4)[3], 5)
+t.eq_int("packed+unpacked order last", pb.pb_get_repeated_varints(mm2, 4)[4], 6)
+mm3: pb.PbMessage = pb.pb_decode(bf.hex_to_bytes("0a0208010a02100a"))
+merged: pb.PbMessage = pb.pb_get_message(mm3, 1)
+t.eq_int("merged messages", pb.pb_get_varint(merged, 1) + pb.pb_get_varint(merged, 2), 11)
+bad_pack: pb.PbMessage = pb.pb_decode(bf.hex_to_bytes("220180"))
+pb.pb_get_repeated_varints(bad_pack, 4)
+t.eq_int("malformed packed run sets err", bad_pack.err, pb.ERR_TRUNCATED)
+
+# --- groups (wire types 3 and 4) -------------------------------------------------------
+g: pb.PbMessage = pb.pb_decode(bf.hex_to_bytes("0b0801" + "0c" + "1002"))
+t.eq_int("group decode err", g.err, 0)
+t.eq_int("group field count", pb.pb_field_count(g), 2)
+t.eq_hex("group re-encodes", pb.pb_encode(g), "0b080 10c1002".replace(" ", ""))
+t.eq_int("group after", pb.pb_get_varint(g, 2), 2)
+t.eq_int("nested groups ok at depth 90", pb.pb_decode(nested_groups(90)).err, 0)
+t.eq_int("nested groups too deep", pb.pb_decode(nested_groups(101)).err, pb.ERR_DEPTH)
+t.eq_int("depth limit configurable", pb.pb_decode(nested_groups(101), 200).err, 0)
+t.eq_int("wire_is_valid", pb.wire_is_valid(nested_groups(50)), 0)
+t.eq_int("wrong end group", pb.pb_decode(bf.hex_to_bytes("0b14")).err, pb.ERR_GROUP)
+t.eq_int("unterminated group", pb.pb_decode(bf.hex_to_bytes("0b0801")).err, pb.ERR_GROUP)
+t.eq_int("stray end group", pb.pb_decode(bf.hex_to_bytes("0c")).err, pb.ERR_GROUP)
+
+# --- malformed input -------------------------------------------------------------------
+t.eq_int("empty is valid", pb.pb_decode([]).err, 0)
+t.eq_int("truncated varint", pb.pb_decode(bf.hex_to_bytes("0880")).err, pb.ERR_TRUNCATED)
+t.eq_int("eleven byte varint", pb.pb_decode(bf.hex_to_bytes("08ffffffffffffffffffff01")).err, pb.ERR_VARINT)
+t.eq_int("tenth byte 2", pb.pb_decode(bf.hex_to_bytes("08ffffffffffffffffff02")).err, pb.ERR_VARINT)
+t.eq_int("tenth byte 1 ok", pb.pb_decode(bf.hex_to_bytes("08ffffffffffffffffff01")).err, 0)
+t.eq_int("non-minimal varint accepted", pb.pb_decode(bf.hex_to_bytes("088000")).err, 0)
+t.eq_int("field number 0", pb.pb_decode(bf.hex_to_bytes("0001")).err, pb.ERR_FIELD_NUMBER)
+t.eq_int("wire type 6", pb.pb_decode(bf.hex_to_bytes("0e")).err, pb.ERR_WIRE_TYPE)
+t.eq_int("wire type 7", pb.pb_decode(bf.hex_to_bytes("0f")).err, pb.ERR_WIRE_TYPE)
+t.eq_int("length beyond input", pb.pb_decode(bf.hex_to_bytes("120541")).err, pb.ERR_LENGTH)
+t.eq_int("huge length", pb.pb_decode(bf.hex_to_bytes("12ffffffffffffffff01")).err, pb.ERR_LENGTH)
+t.eq_int("truncated fixed32", pb.pb_decode(bf.hex_to_bytes("0d010000")).err, pb.ERR_TRUNCATED)
+t.eq_int("truncated fixed64", pb.pb_decode(bf.hex_to_bytes("11010000000000")).err, pb.ERR_TRUNCATED)
+t.eq_int("max field number ok", pb.pb_decode(bf.hex_to_bytes("f8ffffff0f00")).err, 0)
+t.eq_int("field number 2^29 rejected", pb.pb_decode(bf.hex_to_bytes("8080808010" + "00")).err, pb.ERR_FIELD_NUMBER)
+t.eq_int("input over max_bytes", pb.pb_decode(bf.hex_to_bytes("0801"), 100, 1).err, pb.ERR_LIMIT)
+t.eq_int("field count limit", pb.pb_decode(bf.hex_to_bytes("08010801"), 100, 1000, 1).err, pb.ERR_LIMIT)
+t.check("string utf8 invalid detected", not pb.pb_string_ok(pb.pb_decode(bf.hex_to_bytes("0a02c328")), 1))
+t.check("string utf8 valid", pb.pb_string_ok(pb.pb_decode(bf.hex_to_bytes("0a02c3a9")), 1))
+
+# --- unknown fields survive; decoded input is not modified by builders --------------------------
+src: list[int] = bf.hex_to_bytes("0801" + "a80f0a" + "3a02aabb")
+um: pb.PbMessage = pb.pb_decode(src)
+before: int = len(src)
+pb.pb_add_varint(um, 2, 5)
+pb.pb_add_string(um, 3, "x")
+t.eq_int("input list untouched", len(src), before)
+t.eq_hex("unknown preserved on encode", pb.pb_encode(um), "0801" + "a80f0a" + "3a02aabb" + "1005" + "1a0178")
+pb.pb_clear(um, 1)
+t.eq_int("clear removes", pb.pb_field_count(um), 4)
+
+# --- legacy 0.1 string helpers still work -----------------------------------------------------
+lm: str = pb.field_varint(1, 150) + pb.field_text(2, "tigr")
+t.eq_int("legacy first_varint", pb.first_varint(lm, 1), 150)
+t.eq_str("legacy first_text", pb.first_text(lm, 2), "tigr")
+t.eq_int("legacy decode_varint", pb.decode_varint(chr(172) + chr(2))[0], 300)
+
+print("tigr-protobuf: passed=" + str(t.passed) + " failed=" + str(t.failed))
+if t.failed != 0:
+    sys.exit(1)

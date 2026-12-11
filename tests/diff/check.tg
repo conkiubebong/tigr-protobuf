@@ -1,0 +1,311 @@
+﻿"""Compare tigr-protobuf with prost (Rust) and google.golang.org/protobuf (Go).
+
+Run:  daomai run --path <tigr-protobuf> --path <tigr-binformat> check.tg <workdir>
+
+Inputs in <workdir> (see gen.tg): cases.txt, raw.txt, raw_labels.txt, utf8.txt, and the library outputs
+rs_cases.txt go_cases.txt rs_raw.txt go_raw.txt rs_utf8.txt go_utf8.txt. Prints every disagreement
+(at most 20 per category) and one `SUMMARY <category> checks=N mismatches=M` line per category.
+Exit status 1 when a category other than the informational `raw-*-deepgroups` has a mismatch.
+"""
+
+import sys
+import fs
+import tigr_protobuf as pb
+from tigr_binformat import bytes_to_hex, hex_to_bytes, u64_to_text, utf8_valid
+
+
+class Tally:
+    name: str
+    checks: int
+    mism: int
+    shown: int
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.checks = 0
+        self.mism = 0
+        self.shown = 0
+
+    def check(self, good: bool, detail: str) -> None:
+        self.checks += 1
+        if not good:
+            self.mism += 1
+            if self.shown < 20:
+                self.shown += 1
+                print("MISMATCH " + self.name + ": " + detail)
+
+    def summary(self) -> str:
+        return "SUMMARY " + self.name + " checks=" + str(self.checks) + " mismatches=" + str(self.mism)
+
+
+def read_lines(path: str) -> list[str]:
+    parts: list[str] = fs.read_text(path).split("\n")
+    if len(parts) > 0 and parts[len(parts) - 1] == "":
+        parts.pop()
+    return parts
+
+
+def hex32(v: int) -> str:
+    return bytes_to_hex([(v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255])
+
+
+def hex64(v: int) -> str:
+    return bytes_to_hex([(v >> 56) & 255, (v >> 48) & 255, (v >> 40) & 255, (v >> 32) & 255, (v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255])
+
+
+def join_ints(vals: list[int]) -> str:
+    parts: list[str] = []
+    for v in vals:
+        parts.append(str(v))
+    return ",".join(parts)
+
+
+def spec_of(msg: pb.PbMessage) -> str:
+    """Re-derive the SPEC text from a decoded message through the typed accessors."""
+    t: list[str] = []
+    if pb.pb_has(msg, 1):
+        t.append("a=" + str(pb.pb_get_int32(msg, 1)))
+    if pb.pb_has(msg, 2):
+        t.append("b=" + str(pb.pb_get_varint(msg, 2)))
+    if pb.pb_has(msg, 3):
+        t.append("c=" + str(pb.pb_get_uint32(msg, 3)))
+    if pb.pb_has(msg, 4):
+        t.append("d=" + u64_to_text(pb.pb_get_varint(msg, 4)))
+    if pb.pb_has(msg, 5):
+        t.append("e=" + str(pb.pb_get_sint32(msg, 5)))
+    if pb.pb_has(msg, 6):
+        t.append("f=" + str(pb.pb_get_sint64(msg, 6)))
+    if pb.pb_has(msg, 7):
+        if pb.pb_get_bool(msg, 7):
+            t.append("g=1")
+        else:
+            t.append("g=0")
+    if pb.pb_has(msg, 8):
+        t.append("h=" + str(pb.pb_get_fixed32(msg, 8)))
+    if pb.pb_has(msg, 9):
+        t.append("i=" + u64_to_text(pb.pb_get_fixed64(msg, 9)))
+    if pb.pb_has(msg, 10):
+        t.append("j=" + str(pb.pb_get_sfixed32(msg, 10)))
+    if pb.pb_has(msg, 11):
+        t.append("k=" + str(pb.pb_get_fixed64(msg, 11)))
+    if pb.pb_has(msg, 12):
+        t.append("l=" + hex32(pb.pb_get_fixed32(msg, 12)))
+    if pb.pb_has(msg, 13):
+        t.append("m=" + hex64(pb.pb_get_fixed64(msg, 13)))
+    if pb.pb_has(msg, 14):
+        t.append("n=" + bytes_to_hex(pb.pb_get_bytes(msg, 14)))
+    if pb.pb_has(msg, 15):
+        t.append("o=" + bytes_to_hex(pb.pb_get_bytes(msg, 15)))
+    if pb.pb_has(msg, 16):
+        sub: pb.PbMessage = pb.pb_get_message(msg, 16)
+        parts: list[str] = []
+        if pb.pb_has(sub, 1):
+            parts.append("x:" + str(pb.pb_get_int32(sub, 1)))
+        if pb.pb_has(sub, 2):
+            parts.append("y:" + bytes_to_hex(pb.pb_get_bytes(sub, 2)))
+        if sub.err != 0:
+            parts.append("SUBERR")
+        t.append("p=" + ",".join(parts))
+    if pb.pb_has(msg, 17):
+        t.append("q=" + join_ints(pb.pb_get_repeated_int32(msg, 17)))
+    if pb.pb_has(msg, 18):
+        strs: list[str] = []
+        cnt: int = pb.pb_count_len(msg, 18)
+        k: int = 0
+        while k < cnt:
+            strs.append(bytes_to_hex(pb.pb_get_len_at(msg, 18, k)))
+            k += 1
+        t.append("r=" + ",".join(strs))
+    if pb.pb_has(msg, 19):
+        ds: list[str] = []
+        for x in pb.pb_get_repeated_fixed64(msg, 19):
+            ds.append(hex64(x))
+        t.append("s=" + ",".join(ds))
+    if pb.pb_has(msg, 20):
+        t.append("t=" + join_ints(pb.pb_get_repeated_sint64(msg, 20)))
+    if pb.pb_has(msg, 21):
+        t.append("u=" + join_ints(pb.pb_get_repeated_fixed32(msg, 21)))
+    if pb.pb_has(msg, 22):
+        us: list[str] = []
+        for y in pb.pb_get_repeated_varints(msg, 22):
+            us.append(u64_to_text(y))
+        t.append("v=" + ",".join(us))
+    if pb.pb_has(msg, 23):
+        fs32: list[str] = []
+        for z in pb.pb_get_repeated_fixed32(msg, 23):
+            fs32.append(hex32(z))
+        t.append("w=" + ",".join(fs32))
+    if msg.err != 0:
+        t.append("ERR=" + pb.error_name(msg.err))
+    return " ".join(t)
+
+
+def decode_hex(h: str) -> pb.PbMessage:
+    return pb.pb_decode(hex_to_bytes(h))
+
+
+def raw_bytes(line: str) -> list[int]:
+    if line == "-":
+        return []
+    return hex_to_bytes(line)
+
+
+def tigr_accepts(data: list[int]) -> bool:
+    return pb.pb_decode(data).err == 0
+
+
+def utf8_ok(h: str) -> bool:
+    """Tigr's decision on a message with string fields 14, 16.2 and 18: wire-valid and every string well formed."""
+    msg: pb.PbMessage = decode_hex(h)
+    if msg.err != 0:
+        return False
+    if not pb.pb_string_ok(msg, 14):
+        return False
+    if pb.pb_has(msg, 16):
+        sub: pb.PbMessage = pb.pb_get_message(msg, 16)
+        if sub.err != 0 or not pb.pb_string_ok(sub, 2):
+            return False
+    cnt: int = pb.pb_count_len(msg, 18)
+    i: int = 0
+    while i < cnt:
+        if not utf8_valid(pb.pb_get_len_at(msg, 18, i)):
+            return False
+        i += 1
+    return True
+
+
+class Labels:
+    names: list[str]
+    checks: list[int]
+    mism: list[int]
+
+    def __init__(self) -> None:
+        self.names = []
+        self.checks = []
+        self.mism = []
+
+    def add(self, name: str, good: bool) -> None:
+        i: int = 0
+        while i < len(self.names):
+            if self.names[i] == name:
+                break
+            i += 1
+        if i == len(self.names):
+            self.names.append(name)
+            self.checks.append(0)
+            self.mism.append(0)
+        self.checks[i] += 1
+        if not good:
+            self.mism[i] += 1
+
+    def report(self, title: str) -> None:
+        i: int = 0
+        while i < len(self.names):
+            print("DETAIL " + title + " " + self.names[i] + " checks=" + str(self.checks[i]) + " mismatches=" + str(self.mism[i]))
+            i += 1
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("usage: check.tg <workdir>")
+        return 2
+    w: str = sys.argv[1]
+    cases: list[str] = read_lines(w + "/cases.txt")
+    rs: list[str] = read_lines(w + "/rs_cases.txt")
+    go: list[str] = read_lines(w + "/go_cases.txt")
+    t_self: Tally = Tally("spec-tigr")
+    t_acc: Tally = Tally("accessor-double")
+    t_enc_rs: Tally = Tally("enc-rs")
+    t_enc_go: Tally = Tally("enc-go")
+    t_spec_rs: Tally = Tally("spec-rs")
+    t_spec_go: Tally = Tally("spec-go")
+    n: int = 0
+    while n < len(cases):
+        kv: list[str] = cases[n].split("\t")
+        spec: str = kv[0]
+        hexed: str = kv[1]
+        where: str = "line " + str(n + 1) + " spec=" + spec[0:160]
+        m0: pb.PbMessage = decode_hex(hexed)
+        d0: str = spec_of(m0)
+        t_self.check(d0 == spec, where + "\n   derived=" + d0[0:160])
+        if pb.pb_has(m0, 13):
+            x: float = pb.pb_get_double(m0, 13)
+            if x == x:
+                t_acc.check(__float_bits(x) == pb.pb_get_fixed64(m0, 13), where)
+        if rs[n] != "-":
+            t_enc_rs.check(rs[n] == hexed, where + "\n   prost=" + rs[n][0:160] + "\n   tigr =" + hexed[0:160])
+            d1: str = spec_of(decode_hex(rs[n]))
+            t_spec_rs.check(d1 == spec, where + "\n   derived=" + d1[0:160])
+        if go[n] != "-":
+            t_enc_go.check(go[n] == hexed, where + "\n   go  =" + go[n][0:160] + "\n   tigr=" + hexed[0:160])
+            d2: str = spec_of(decode_hex(go[n]))
+            t_spec_go.check(d2 == spec, where + "\n   derived=" + d2[0:160])
+        n += 1
+
+    raws: list[str] = read_lines(w + "/raw.txt")
+    labels: list[str] = read_lines(w + "/raw_labels.txt")
+    rrs: list[str] = read_lines(w + "/rs_raw.txt")
+    rgo: list[str] = read_lines(w + "/go_raw.txt")
+    t_rself: Tally = Tally("raw-self")
+    t_rrs: Tally = Tally("raw-rs")
+    t_rgo: Tally = Tally("raw-go")
+    t_rrs_deep: Tally = Tally("raw-rs-deepgroups")
+    t_rgo_deep: Tally = Tally("raw-go-deepgroups")
+    lab_rs: Labels = Labels()
+    lab_go: Labels = Labels()
+    ok_count: int = 0
+    j: int = 0
+    while j < len(raws):
+        data: list[int] = raw_bytes(raws[j])
+        tigr_ok: bool = tigr_accepts(data)
+        if tigr_ok:
+            ok_count += 1
+        t_rself.check(tigr_ok == (pb.wire_is_valid(data) == 0), "raw line " + str(j + 1) + " " + labels[j] + " pb_decode vs wire_is_valid: " + raws[j][0:100])
+        want: str = "ERR"
+        if tigr_ok:
+            want = "OK"
+        info: str = "raw line " + str(j + 1) + " [" + labels[j] + "] tigr=" + want + " input=" + raws[j][0:120]
+        if labels[j] == "groups-deep":
+            t_rrs_deep.check(rrs[j] == want, info + " prost=" + rrs[j])
+            t_rgo_deep.check(rgo[j] == want, info + " go=" + rgo[j])
+        else:
+            t_rrs.check(rrs[j] == want, info + " prost=" + rrs[j])
+            t_rgo.check(rgo[j] == want, info + " go=" + rgo[j])
+            lab_rs.add(labels[j], rrs[j] == want)
+            lab_go.add(labels[j], rgo[j] == want)
+        j += 1
+    print("INFO raw inputs accepted by Tigr: " + str(ok_count) + " of " + str(len(raws)))
+
+    us: list[str] = read_lines(w + "/utf8.txt")
+    urs: list[str] = read_lines(w + "/rs_utf8.txt")
+    ugo: list[str] = read_lines(w + "/go_utf8.txt")
+    t_urs: Tally = Tally("utf8-rs")
+    t_ugo: Tally = Tally("utf8-go")
+    valid_count: int = 0
+    q: int = 0
+    while q < len(us):
+        good: bool = utf8_ok(us[q])
+        w2: str = "OK"
+        if not good:
+            w2 = "ERR"
+        else:
+            valid_count += 1
+        t_urs.check(urs[q] == w2, "utf8 line " + str(q + 1) + " tigr=" + w2 + " prost=" + urs[q] + " input=" + us[q][0:100])
+        t_ugo.check(ugo[q] == w2, "utf8 line " + str(q + 1) + " tigr=" + w2 + " go=" + ugo[q] + " input=" + us[q][0:100])
+        q += 1
+    print("INFO utf8 inputs accepted by Tigr: " + str(valid_count) + " of " + str(len(us)))
+
+    lab_rs.report("raw-rs")
+    lab_go.report("raw-go")
+    bad: int = 0
+    all_tallies: list[Tally] = [t_self, t_acc, t_enc_rs, t_enc_go, t_spec_rs, t_spec_go, t_rself, t_rrs, t_rgo, t_rrs_deep, t_rgo_deep, t_urs, t_ugo]
+    for tl in all_tallies:
+        print(tl.summary())
+        if tl.name != "raw-rs-deepgroups" and tl.name != "raw-go-deepgroups":
+            bad += tl.mism
+    if bad > 0:
+        return 1
+    return 0
+
+
+sys.exit(main())

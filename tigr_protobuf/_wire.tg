@@ -1,0 +1,508 @@
+﻿"""Protocol Buffers wire format over byte lists: writers and a sans-IO field reader.
+
+Values are `list[int]` bytes. 64-bit quantities are Tigr `int` bit patterns, so a
+`uint64` above 2**63-1 and a negative `int64` are the same bits; use
+`tigr_binformat.u64_to_text` to print one as unsigned.
+
+Decoding follows what Go `protowire` and Rust `prost` accept: a varint is at most
+10 bytes and the 10th byte is 0 or 1; field numbers are 1..536870911; wire types 6
+and 7 are rejected; a length-delimited payload must fit in the input; a start group
+needs the matching end group. Non-minimal varints (`80 00`) are accepted.
+"""
+
+from tigr_binformat import utf8_valid, put_u32_le, put_u64_le, get_u32_le, get_u64_le
+from tigr_binformat import shl64, shr64_logical
+
+WIRE_VARINT: int = 0
+WIRE_I64: int = 1
+WIRE_LEN: int = 2
+WIRE_SGROUP: int = 3
+WIRE_EGROUP: int = 4
+WIRE_I32: int = 5
+
+MAX_FIELD_NUMBER: int = 536870911
+DEFAULT_MAX_DEPTH: int = 100
+
+ERR_OK: int = 0
+ERR_TRUNCATED: int = 1
+ERR_VARINT: int = 2
+ERR_WIRE_TYPE: int = 3
+ERR_FIELD_NUMBER: int = 4
+ERR_LENGTH: int = 5
+ERR_GROUP: int = 6
+ERR_DEPTH: int = 7
+ERR_UTF8: int = 8
+ERR_LIMIT: int = 9
+ERR_TYPE: int = 10
+
+_SIGN64: int = -9223372036854775807 - 1
+
+
+def error_name(code: int) -> str:
+    """A short name for an `ERR_*` code."""
+    if code == ERR_OK:
+        return "ok"
+    if code == ERR_TRUNCATED:
+        return "truncated input"
+    if code == ERR_VARINT:
+        return "invalid varint"
+    if code == ERR_WIRE_TYPE:
+        return "invalid wire type"
+    if code == ERR_FIELD_NUMBER:
+        return "invalid field number"
+    if code == ERR_LENGTH:
+        return "length exceeds input"
+    if code == ERR_GROUP:
+        return "unbalanced group"
+    if code == ERR_DEPTH:
+        return "nesting too deep"
+    if code == ERR_UTF8:
+        return "invalid UTF-8"
+    if code == ERR_LIMIT:
+        return "limit exceeded"
+    if code == ERR_TYPE:
+        return "wrong wire type for field"
+    return "unknown error"
+
+
+# ---------------------------------------------------------------- writers --
+
+
+def put_varint(out: list[int], v: int) -> None:
+    """Append `v` as a base-128 varint. A negative `v` is its 64-bit pattern (10 bytes)."""
+    u: int = v
+    if u < 0:
+        out.append((u & 127) | 128)
+        u = shr64_logical(u, 7)
+    while u >= 128:
+        out.append((u & 127) | 128)
+        u = u >> 7
+    out.append(u)
+
+
+def varint_size(v: int) -> int:
+    """Number of bytes `put_varint` writes for `v`."""
+    if v < 0:
+        return 10
+    n: int = 1
+    u: int = v
+    while u >= 128:
+        u = u >> 7
+        n += 1
+    return n
+
+
+def zigzag64(n: int) -> int:
+    """ZigZag-map a signed 64-bit integer to its unsigned bit pattern."""
+    return shl64(n, 1) ^ (n >> 63)
+
+
+def unzigzag64(u: int) -> int:
+    """Inverse of `zigzag64`."""
+    return shr64_logical(u, 1) ^ (0 - (u & 1))
+
+
+def zigzag32(n: int) -> int:
+    """ZigZag-map a signed 32-bit integer (result 0..2**32-1)."""
+    return ((n << 1) ^ (n >> 31)) & 4294967295
+
+
+def unzigzag32(u: int) -> int:
+    """Inverse of `zigzag32` for a value 0..2**32-1."""
+    return (u >> 1) ^ (0 - (u & 1))
+
+
+def put_tag(out: list[int], field: int, wire: int) -> None:
+    """Append the field key `field << 3 | wire`."""
+    put_varint(out, (field << 3) | wire)
+
+
+def put_fixed32(out: list[int], v: int) -> None:
+    """Append the low 32 bits of `v`, little-endian."""
+    put_u32_le(out, v)
+
+
+def put_fixed64(out: list[int], v: int) -> None:
+    """Append a 64-bit pattern, little-endian."""
+    put_u64_le(out, v)
+
+
+def put_double(out: list[int], x: float) -> None:
+    """Append a binary64 float, little-endian."""
+    put_u64_le(out, __float_bits(x))
+
+
+def put_float(out: list[int], x: float) -> None:
+    """Append `x` rounded to binary32, little-endian."""
+    put_u32_le(out, f32_bits(x))
+
+
+def put_len_bytes(out: list[int], data: list[int]) -> None:
+    """Append a length prefix and the bytes of `data`."""
+    put_varint(out, len(data))
+    out.extend(data)
+
+
+def field_varint_bytes(out: list[int], field: int, v: int) -> None:
+    """Append a varint field (int32/int64/uint32/uint64/bool/enum): key then value."""
+    put_tag(out, field, WIRE_VARINT)
+    put_varint(out, v)
+
+
+def field_int32_bytes(out: list[int], field: int, v: int) -> None:
+    """Append an `int32` field; a negative value takes 10 bytes as the protobuf specification requires."""
+    put_tag(out, field, WIRE_VARINT)
+    put_varint(out, v)
+
+
+def field_sint_bytes(out: list[int], field: int, v: int) -> None:
+    """Append a `sint32` or `sint64` field (ZigZag)."""
+    put_tag(out, field, WIRE_VARINT)
+    put_varint(out, zigzag64(v))
+
+
+def field_bool_bytes(out: list[int], field: int, flag: bool) -> None:
+    """Append a `bool` field."""
+    put_tag(out, field, WIRE_VARINT)
+    if flag:
+        out.append(1)
+    else:
+        out.append(0)
+
+
+def field_fixed32_bytes(out: list[int], field: int, v: int) -> None:
+    """Append a `fixed32`, `sfixed32` field."""
+    put_tag(out, field, WIRE_I32)
+    put_u32_le(out, v)
+
+
+def field_fixed64_bytes(out: list[int], field: int, v: int) -> None:
+    """Append a `fixed64`, `sfixed64` field."""
+    put_tag(out, field, WIRE_I64)
+    put_u64_le(out, v)
+
+
+def field_double_bytes(out: list[int], field: int, x: float) -> None:
+    """Append a `double` field."""
+    put_tag(out, field, WIRE_I64)
+    put_double(out, x)
+
+
+def field_float_bytes(out: list[int], field: int, x: float) -> None:
+    """Append a `float` field."""
+    put_tag(out, field, WIRE_I32)
+    put_float(out, x)
+
+
+def field_len_bytes(out: list[int], field: int, data: list[int]) -> None:
+    """Append a `bytes`, `string` or embedded-message field whose payload is `data`."""
+    put_tag(out, field, WIRE_LEN)
+    put_len_bytes(out, data)
+
+
+def field_packed_varints_bytes(out: list[int], field: int, values: list[int]) -> None:
+    """Append a packed repeated varint field (nothing for an empty list)."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_varint(body, values[i])
+        i += 1
+    field_len_bytes(out, field, body)
+
+
+def field_packed_sints_bytes(out: list[int], field: int, values: list[int]) -> None:
+    """Append a packed repeated `sint32`/`sint64` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_varint(body, zigzag64(values[i]))
+        i += 1
+    field_len_bytes(out, field, body)
+
+
+def field_packed_fixed32_bytes(out: list[int], field: int, values: list[int]) -> None:
+    """Append a packed repeated `fixed32`/`sfixed32` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_u32_le(body, values[i])
+        i += 1
+    field_len_bytes(out, field, body)
+
+
+def field_packed_fixed64_bytes(out: list[int], field: int, values: list[int]) -> None:
+    """Append a packed repeated `fixed64`/`sfixed64` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_u64_le(body, values[i])
+        i += 1
+    field_len_bytes(out, field, body)
+
+
+def field_packed_doubles_bytes(out: list[int], field: int, values: list[float]) -> None:
+    """Append a packed repeated `double` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_double(body, values[i])
+        i += 1
+    field_len_bytes(out, field, body)
+
+
+def field_packed_floats_bytes(out: list[int], field: int, values: list[float]) -> None:
+    """Append a packed repeated `float` field."""
+    if len(values) == 0:
+        return
+    body: list[int] = []
+    i: int = 0
+    while i < len(values):
+        put_float(body, values[i])
+        i += 1
+    field_len_bytes(out, field, body)
+
+
+# ----------------------------------------------------------------- reader --
+
+
+class PbReader:
+    """Pull parser over `data[start:end]` that never copies the input.
+
+    Call `next()`; on True `field` and `wire` describe the field header and exactly
+    one of the `read_*` methods (or `skip`) must consume the value. `next()` returns
+    False at the end of the region or on error: check `err` (0 means a clean end).
+    After `read_len` the payload is `data[span_start:span_end]`, which can be handed
+    to a new `PbReader` for an embedded message.
+    """
+
+    data: list[int]
+    pos: int
+    end: int
+    err: int
+    field: int
+    wire: int
+    span_start: int
+    span_end: int
+    max_depth: int
+
+    def __init__(self, data: list[int], start: int, end: int) -> None:
+        self.data = data
+        self.pos = start
+        self.end = end
+        self.err = ERR_OK
+        self.field = 0
+        self.wire = 0
+        self.span_start = 0
+        self.span_end = 0
+        self.max_depth = DEFAULT_MAX_DEPTH
+
+    def fail(self, code: int) -> int:
+        """Record the first error; later calls keep it. Returns 0 for convenience."""
+        if self.err == ERR_OK:
+            self.err = code
+        return 0
+
+    def varint(self) -> int:
+        """Read a raw varint at `pos` (up to 10 bytes). On failure sets `err` and returns 0."""
+        pos: int = self.pos
+        end: int = self.end
+        data: list[int] = self.data
+        if pos >= end:
+            return self.fail(ERR_TRUNCATED)
+        b: int = data[pos]
+        if b < 128:
+            self.pos = pos + 1
+            return b
+        result: int = b & 127
+        shift: int = 7
+        pos += 1
+        while shift < 63:
+            if pos >= end:
+                return self.fail(ERR_TRUNCATED)
+            b = data[pos]
+            pos += 1
+            result = result | ((b & 127) << shift)
+            if b < 128:
+                self.pos = pos
+                return result
+            shift += 7
+        # tenth byte: only bit 63 may be set
+        if pos >= end:
+            return self.fail(ERR_TRUNCATED)
+        b = data[pos]
+        pos += 1
+        if b > 1:
+            return self.fail(ERR_VARINT)
+        self.pos = pos
+        if b == 1:
+            return result | _SIGN64
+        return result
+
+    def next(self) -> bool:
+        """Advance to the next field header. False at the end of the region or on error."""
+        if self.err != ERR_OK or self.pos >= self.end:
+            return False
+        key: int = self.varint()
+        if self.err != ERR_OK:
+            return False
+        if key < 0:
+            self.fail(ERR_FIELD_NUMBER)
+            return False
+        wire: int = key & 7
+        field: int = key >> 3
+        if field == 0 or field > MAX_FIELD_NUMBER:
+            self.fail(ERR_FIELD_NUMBER)
+            return False
+        if wire > 5:
+            self.fail(ERR_WIRE_TYPE)
+            return False
+        self.field = field
+        self.wire = wire
+        return True
+
+    def read_varint(self) -> int:
+        """Value of a wire-type-0 field as a 64-bit pattern."""
+        if self.wire != WIRE_VARINT:
+            return self.fail(ERR_TYPE)
+        return self.varint()
+
+    def read_fixed32(self) -> int:
+        """Value of a wire-type-5 field (0..2**32-1)."""
+        if self.wire != WIRE_I32:
+            return self.fail(ERR_TYPE)
+        if self.pos + 4 > self.end:
+            return self.fail(ERR_TRUNCATED)
+        v: int = get_u32_le(self.data, self.pos)
+        self.pos += 4
+        return v
+
+    def read_fixed64(self) -> int:
+        """Value of a wire-type-1 field as a 64-bit pattern."""
+        if self.wire != WIRE_I64:
+            return self.fail(ERR_TYPE)
+        if self.pos + 8 > self.end:
+            return self.fail(ERR_TRUNCATED)
+        v: int = get_u64_le(self.data, self.pos)
+        self.pos += 8
+        return v
+
+    def read_len(self) -> int:
+        """Consume a wire-type-2 field. Returns its length and sets `span_start`/`span_end`."""
+        if self.wire != WIRE_LEN:
+            return self.fail(ERR_TYPE)
+        n: int = self.varint()
+        if self.err != ERR_OK:
+            return 0
+        if n < 0 or n > self.end - self.pos:
+            return self.fail(ERR_LENGTH)
+        self.span_start = self.pos
+        self.span_end = self.pos + n
+        self.pos += n
+        return n
+
+    def skip_group(self, field: int, depth: int) -> bool:
+        """Skip to the end group matching start group `field`; the cursor is after its key."""
+        if depth >= self.max_depth:
+            self.fail(ERR_DEPTH)
+            return False
+        while self.pos < self.end:
+            mark: int = self.pos
+            key: int = self.varint()
+            if self.err != ERR_OK:
+                return False
+            if key < 0:
+                self.fail(ERR_FIELD_NUMBER)
+                return False
+            wire: int = key & 7
+            f: int = key >> 3
+            if f == 0 or f > MAX_FIELD_NUMBER:
+                self.fail(ERR_FIELD_NUMBER)
+                return False
+            if wire == WIRE_VARINT:
+                self.varint()
+            elif wire == WIRE_I64:
+                if self.pos + 8 > self.end:
+                    self.fail(ERR_TRUNCATED)
+                self.pos += 8
+            elif wire == WIRE_LEN:
+                n: int = self.varint()
+                if self.err != ERR_OK:
+                    return False
+                if n < 0 or n > self.end - self.pos:
+                    self.fail(ERR_LENGTH)
+                    return False
+                self.pos += n
+            elif wire == WIRE_SGROUP:
+                if not self.skip_group(f, depth + 1):
+                    return False
+            elif wire == WIRE_EGROUP:
+                if f != field:
+                    self.fail(ERR_GROUP)
+                    return False
+                self.span_end = mark
+                return True
+            elif wire == WIRE_I32:
+                if self.pos + 4 > self.end:
+                    self.fail(ERR_TRUNCATED)
+                self.pos += 4
+            else:
+                self.fail(ERR_WIRE_TYPE)
+                return False
+            if self.err != ERR_OK:
+                return False
+        self.fail(ERR_GROUP)
+        return False
+
+    def skip(self) -> bool:
+        """Skip the value of the current field (a start group is skipped through its end group).
+
+        For a group, `span_start`/`span_end` then cover the group body without the end key."""
+        w: int = self.wire
+        if w == WIRE_VARINT:
+            self.varint()
+        elif w == WIRE_I64:
+            if self.pos + 8 > self.end:
+                self.fail(ERR_TRUNCATED)
+            else:
+                self.pos += 8
+        elif w == WIRE_LEN:
+            self.read_len()
+        elif w == WIRE_SGROUP:
+            self.span_start = self.pos
+            self.skip_group(self.field, 0)
+        elif w == WIRE_EGROUP:
+            self.fail(ERR_GROUP)
+        elif w == WIRE_I32:
+            if self.pos + 4 > self.end:
+                self.fail(ERR_TRUNCATED)
+            else:
+                self.pos += 4
+        else:
+            self.fail(ERR_WIRE_TYPE)
+        return self.err == ERR_OK
+
+
+def wire_is_valid(data: list[int], max_depth: int = 100) -> int:
+    """Check that `data` is a well-formed message at the wire level; returns an `ERR_*` code (0 = valid)."""
+    r: PbReader = PbReader(data, 0, len(data))
+    r.max_depth = max_depth
+    while r.next():
+        r.skip()
+        if r.err != ERR_OK:
+            return r.err
+    return r.err
+
+
+def string_is_valid(data: list[int], start: int, end: int) -> bool:
+    """True when `data[start:end]` is well-formed UTF-8 (proto3 `string` rule)."""
+    return utf8_valid(data[start:end])

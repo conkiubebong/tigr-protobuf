@@ -1,0 +1,4 @@
+work/
+rust/target/
+go/*.exe
+go/diffgo

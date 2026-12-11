@@ -1,0 +1,62 @@
+﻿# Throughput benchmark. Build and run:
+#   daomai build tests/bench_protobuf.tg --path . --path ../tigr-binformat --release -o bench
+#   ./bench 100 validate|decode|encode|packed      (prints bytes processed; MB/s = bytes / seconds)
+import sys
+import tigr_protobuf as pb
+
+
+def sample(rows: int) -> list[int]:
+    m: pb.PbMessage = pb.pb_new()
+    i: int = 0
+    while i < rows:
+        row: pb.PbMessage = pb.pb_new()
+        pb.pb_add_varint(row, 1, i * 7919)
+        pb.pb_add_string(row, 2, "item-" + str(i))
+        pb.pb_add_double(row, 3, i * 1.5)
+        pb.pb_add_sint(row, 4, 0 - i)
+        pb.pb_add_fixed32(row, 5, i)
+        pb.pb_add_bytes(row, 6, [i & 255, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        pb.pb_add_message(m, 1, row)
+        i += 1
+    return pb.pb_encode(m)
+
+
+def packed_sample(n: int) -> list[int]:
+    values: list[int] = []
+    i: int = 0
+    while i < n:
+        values.append(i * 31)
+        i += 1
+    m: pb.PbMessage = pb.pb_new()
+    pb.pb_add_packed_varints(m, 1, values)
+    return pb.pb_encode(m)
+
+
+iterations: int = int(sys.argv[1])
+mode: str = sys.argv[2]
+wire: list[int] = sample(2000)
+packed: list[int] = packed_sample(100000)
+print("message bytes: " + str(len(wire)) + " packed bytes: " + str(len(packed)))
+total: int = 0
+k: int = 0
+decoded: pb.PbMessage = pb.pb_decode(wire)
+while k < iterations:
+    if mode == "validate":
+        if pb.wire_is_valid(wire) == 0:
+            total += len(wire)
+    elif mode == "decode":
+        msg: pb.PbMessage = pb.pb_decode(wire)
+        rows: list[pb.PbMessage] = pb.pb_get_repeated_messages(msg, 1)
+        j: int = 0
+        acc: int = 0
+        while j < len(rows):
+            acc += pb.pb_get_varint(rows[j], 1) + pb.pb_get_fixed32(rows[j], 5)
+            j += 1
+        if acc >= 0:
+            total += len(wire)
+    elif mode == "encode":
+        total += len(pb.pb_encode(decoded))
+    else:
+        total += len(pb.pb_get_repeated_varints(pb.pb_decode(packed), 1)) 
+    k += 1
+print(mode + " units processed: " + str(total))
